@@ -1083,6 +1083,10 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: https://github.com/spycat88/os-build/blob/1d4ab5e4884522cb6e9755979778eb30caa12d07/kernel/patches/0772-input-aw86927-support-the-aw8692x-family-and-vendor-waveform-libraries.patch
   upstream: unknown
 
+- `patches/1319-drm-bridge-lontium-lt8912b-keep-sending-HFP-packets.patch`
+  source: armada
+  upstream: local
+
 - `patches/1111-drm-panel-vtdr6130-add-pocket-duo.patch`
   source: Armada implementation from the unit's Android panel properties.
   upstream: No.

@@ -1,0 +1,39 @@
+From aab146c87a4c077f7c61d08f43a33e86b0e64e3f Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Sat, 26 Dec 2026 01:28:50 -0600
+Subject: [PATCH] drm/bridge: lontium-lt8912b: keep sending HFP packets
+
+Since commit 9a56caf49525 ("drm/bridge: lontium-lt8912b: Do not generate
+HFP") the bridge asks the DSI host to enter low power mode instead of
+sending the horizontal front porch. On Qualcomm hosts this sets
+HFP_POWER_STOP in DSI_VID_CFG0.
+
+On the AYN Odin 2 (SM8550) this breaks the mini-HDMI port. At 1080p60 the
+DSI host floods the log with "dsi_err_worker: status=4" FIFO errors, about
+25000 per second. At 720p60 there are no errors, but the monitor stays
+black.
+
+Drop MIPI_DSI_MODE_VIDEO_NO_HFP. The bridge then locks to 1920x1080
+(htotal 2200, vtotal 1125) with no DSI errors, and the monitor shows a
+picture at 1080p60.
+
+Fixes: 9a56caf49525 ("drm/bridge: lontium-lt8912b: Do not generate HFP")
+---
+ drivers/gpu/drm/bridge/lontium-lt8912b.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/bridge/lontium-lt8912b.c b/drivers/gpu/drm/bridge/lontium-lt8912b.c
+index a4d05dcba9e0..20278e91e9f4 100644
+--- a/drivers/gpu/drm/bridge/lontium-lt8912b.c
++++ b/drivers/gpu/drm/bridge/lontium-lt8912b.c
+@@ -494,7 +494,6 @@ static int lt8912_attach_dsi(struct lt8912 *lt)
+ 
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
+ 			  MIPI_DSI_MODE_LPM |
+-			  MIPI_DSI_MODE_VIDEO_NO_HFP |
+ 			  MIPI_DSI_MODE_NO_EOT_PACKET;
+ 
+ 	ret = devm_mipi_dsi_attach(dev, dsi);
+-- 
+2.55.0
+

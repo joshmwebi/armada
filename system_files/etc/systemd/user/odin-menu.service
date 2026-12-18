@@ -1,0 +1,16 @@
+[Unit]
+Description=Odin 2 Game Mode CPU scheduling hints
+PartOf=gamescope-session-plus@steam.service
+After=gamescope-session-plus@steam.service
+ConditionPathExists=/sys/devices/system/cpu/cpu7
+
+[Service]
+Environment=DISPLAY=:0
+ExecStart=/usr/bin/python3 -u /usr/bin/odin-menu.py
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=gamescope-session-plus@steam.service
