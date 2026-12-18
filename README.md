@@ -99,9 +99,13 @@ build has succeeded, an Odin 2 already running Armada can switch to the fork
 and back:
 
 ```console
-$ sudo bootc switch ghcr.io/joshmwebi/armada:testing          # use the fork
-$ sudo bootc switch ghcr.io/armada-os/armada:testing          # back to stock
+$ sudo bootc switch --enforce-container-sigpolicy ghcr.io/joshmwebi/armada:testing  # use the fork
+$ sudo bootc switch --enforce-container-sigpolicy ghcr.io/armada-os/armada:testing  # back to stock
 ```
+
+`--enforce-container-sigpolicy` makes the device refuse any image that is not
+signed with the expected key. Without it, `bootc` records the image as
+unverified and skips the signature check on every later update.
 
 Reboot after either command. The previous image stays available as a rollback
 (`sudo bootc rollback`). No support is offered for this fork. Report bugs here,
