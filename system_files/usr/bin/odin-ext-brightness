@@ -119,6 +119,16 @@ def steam_display() -> str:
     return min(found)[1] if found else os.environ.get("DISPLAY", ":0")
 
 
+def gamescope_pid() -> int | None:
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if (proc / "comm").read_text().strip() in ("gamescope", "gamescope-wl"):
+                return int(proc.name)
+        except OSError:
+            continue
+    return None
+
+
 def set_gain(gain: float) -> None:
     gain = max(MIN_GAIN, min(1.0, gain))
     xprop_set("GAMESCOPE_SDR_INPUT_GAIN", struct.unpack("<I", struct.pack("<f", gain))[0])
@@ -147,8 +157,19 @@ def watch() -> None:
     bus = None
     last = backlight()
     first = True
+    compositor = gamescope_pid()
+    tick = 0
     try:
         while True:
+            tick += 1
+            if tick % 8 == 0:
+                # A restarted gamescope comes up with the gain and composite atoms reset.
+                pid = gamescope_pid()
+                if pid != compositor:
+                    compositor = pid
+                    if connector and pid and last is not None:
+                        time.sleep(3)
+                        print(f"gamescope restarted -> {apply_external(last / top, bus)}", flush=True)
             now = active_external()
             if now != connector:
                 if now and not connector:
@@ -156,12 +177,15 @@ def watch() -> None:
                     if last is not None and not first:
                         save_state("internal", last)
                     bus = ddc_bus(now)
-                    saved = load_state("external")
+                    saved = None if first else load_state("external")
                     if saved is not None and saved != last:
                         set_backlight(saved)
                         last = saved
                     print(f"{now} active -> {apply_external((last or top) / top, bus)}", flush=True)
                 elif connector and not now:
+                    # Saved here, not per step, so Steam's idle dim is never kept.
+                    if last is not None:
+                        save_state("external", last)
                     set_gain(1.0)
                     bus = None
                     saved = load_state("internal")
@@ -172,7 +196,6 @@ def watch() -> None:
                 connector = now
             current = backlight()
             if connector and current is not None and current != last:
-                save_state("external", current)
                 print(f"slider -> {apply_external(current / top, bus)}", flush=True)
             last = current
             first = False
