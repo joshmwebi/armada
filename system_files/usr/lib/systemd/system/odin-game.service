@@ -4,8 +4,8 @@ After=armada-powerd.service
 ConditionPathExists=/sys/kernel/debug/sched/features
 
 [Service]
-ExecStart=/usr/bin/python3 -u /etc/odin-game.py
-ExecStopPost=/usr/bin/python3 /etc/odin-game.py restore
+ExecStart=/usr/bin/python3 -u /usr/libexec/odin/odin-game.py
+ExecStopPost=/usr/bin/python3 /usr/libexec/odin/odin-game.py restore
 Restart=on-failure
 RestartSec=5
 
