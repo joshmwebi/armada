@@ -16,6 +16,15 @@
                     }
                 }
             ],
+            "ghcr.io/joshmwebi/armada": [
+                {
+                    "type": "sigstoreSigned",
+                    "keyPaths": ["/etc/pki/containers/joshmwebi-armada.pub"],
+                    "signedIdentity": {
+                        "type": "matchRepository"
+                    }
+                }
+            ],
             "ghcr.io/armada-os/armada": [
                 {
                     "type": "sigstoreSigned",
