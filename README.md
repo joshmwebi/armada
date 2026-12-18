@@ -39,6 +39,74 @@
 > back up your data, and read the complete [installation guide](https://armadaos.dev/getting-started/flashing-to-an-sd-card/)
 > before proceeding.
 
+> [!NOTE]
+> **This is a personal fork, not the official Armada.** For the supported
+> release, use [armada-os/armada](https://github.com/armada-os/armada). The
+> rest of this README after the fork section is upstream's and applies to both.
+
+## About this fork
+
+### Goal
+
+Get the most performance and smoothness out of the **AYN Odin 2**
+(Snapdragon 8 Gen 2, Adreno 740 GPU) on Armada, and ship it as a signed image
+that updates over the air like stock Armada.
+
+Two rules shape every change:
+
+- **Tune the chip, not individual games.** Every change is global and
+  automatic, with no per-game settings to maintain. Games are only test loads:
+  a GPU-heavy one, a CPU-heavy one, and menu and title screens for smoothness.
+- **Measure before shipping.** A change goes in only if a repeatable test shows
+  a gain and a broad check shows no regressions. Anything that did not help is
+  dropped, even if it sounds like it should.
+
+"Smooth" here means frames that arrive on time, measured as missed display
+refreshes per minute, as well as higher average FPS.
+
+### What it changes
+
+| Area | Change | Why |
+|---|---|---|
+| Frame timing | `odin-game` service: shorter CPU time slices with a precise timer, display kernel workers at top priority, light CPU sleep only, while a game is open | Frames were late because of scheduler delays and slow wakeups from deep sleep |
+| Core layout | Games stay on the fast cores (3-7); system services and Steam helpers move to the slow cores (0-2) while a game runs | Keeps background work from stealing time from the game |
+| Menus | `odin-menu` user service: Gamescope and the Steam menu renderer run on fast cores | Steam menus stuttered when these threads landed on slow cores |
+| HDMI | Kernel patch for the Odin 2 LT8912B HDMI bridge, plus an EDID service | Fixes 1080p60 output on external displays |
+| External brightness | `odin-ext-brightness`: real backlight control over DDC/CI, or smooth dimming on displays without it | The brightness slider did nothing on an external monitor |
+| Controllers | udev rule for the Steam Controller over Bluetooth | Not detected without it |
+| Signing | The image trusts this fork's cosign key (`ghcr.io/joshmwebi/armada`) | Over-the-air updates require signed images |
+
+On title screens, the timing changes cut missed refreshes from 93 to 8 per
+minute in one test game and from 52 to 6 in another.
+
+### Planned
+
+Driver (Turnip) and compiler backports, a tuned FEX build for Windows games,
+newer DXVK and VKD3D-Proton, GPU clock and memory tuning, and further work on
+input and menu latency. Kernel arguments, device tree and base-image changes
+are tested by hand on a device before they go into the image.
+
+### Relationship to upstream
+
+The fork follows `armada-os/armada` `main` and keeps its changes small and
+Odin 2 specific, so they are easy to rebase and offer upstream. Fixes that are
+useful beyond the Odin 2 are meant to go back to Armada as pull requests.
+
+### Installing
+
+Builds run on GitHub Actions and publish to `ghcr.io/joshmwebi/armada`. Once a
+build has succeeded, an Odin 2 already running Armada can switch to the fork
+and back:
+
+```console
+$ sudo bootc switch ghcr.io/joshmwebi/armada:testing          # use the fork
+$ sudo bootc switch ghcr.io/armada-os/armada:testing          # back to stock
+```
+
+Reboot after either command. The previous image stays available as a rollback
+(`sudo bootc rollback`). No support is offered for this fork. Report bugs here,
+not to the Armada project.
+
 ## About Armada
 
 Armada is a gaming-focused Linux distribution built on
