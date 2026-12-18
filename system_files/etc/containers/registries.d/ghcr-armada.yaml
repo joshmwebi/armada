@@ -1,4 +1,6 @@
 docker:
+  ghcr.io/joshmwebi/armada:
+    use-sigstore-attachments: true
   ghcr.io/virtudude/armada:
     use-sigstore-attachments: true
   ghcr.io/armada-os/armada:
