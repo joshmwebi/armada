@@ -1,0 +1,55 @@
+From: Josh Mwebi <joshmwebi@gmail.com>
+Subject: [PATCH] wlserver: optionally report external displays as internal to
+ Steam
+
+Steam disables its brightness slider whenever gamescope reports the active
+display as external, even when the session can dim that display itself
+(DDC/CI or SDR input gain). With GAMESCOPE_EXTERNAL_BRIGHTNESS_SLIDER=1,
+every output is reported with the internal display flag so the slider stays
+usable. Steam then sends refresh cycle requests for the internal target, so
+those are redirected to the screen type of the active connector.
+---
+ src/wlserver.cpp | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/wlserver.cpp b/src/wlserver.cpp
+index 731b17e..9d2434d 100644
+--- a/src/wlserver.cpp
++++ b/src/wlserver.cpp
+@@ -1376,11 +1376,27 @@ static void create_gamescope_pipewire( void )
+ 
+ //
+ 
++// Steam disables its brightness slider on external displays. With
++// GAMESCOPE_EXTERNAL_BRIGHTNESS_SLIDER=1 every output is reported as internal,
++// so a session that dims external displays itself keeps the slider.
++static bool external_display_reported_as_internal()
++{
++	static const bool s_bEnabled = []
++	{
++		const char *pszValue = getenv( "GAMESCOPE_EXTERNAL_BRIGHTNESS_SLIDER" );
++		return pszValue && pszValue[0] == '1';
++	}();
++	return s_bEnabled;
++}
++
+ static void gamescope_control_set_app_target_refresh_cycle( struct wl_client *client, struct wl_resource *resource, uint32_t fps, uint32_t flags )
+ {
+ 	auto display_type = gamescope::GAMESCOPE_SCREEN_TYPE_EXTERNAL;
+ 	if ( flags & GAMESCOPE_CONTROL_TARGET_REFRESH_CYCLE_FLAG_INTERNAL_DISPLAY )
+ 		display_type = gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL;
++	// Steam only sees an internal display in this mode; aim its target at the active output.
++	if ( external_display_reported_as_internal() && GetBackend()->GetCurrentConnector() )
++		display_type = GetBackend()->GetCurrentConnector()->GetScreenType();
+ 
+ 	steamcompmgr_set_app_refresh_cycle_override(
+ 		display_type,
+@@ -1643,7 +1659,7 @@ static uint32_t get_conn_display_info_flags()
+ 		return 0;
+ 
+ 	uint32_t flags = 0;
+-	if ( pConn->GetScreenType() == gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL )
++	if ( pConn->GetScreenType() == gamescope::GAMESCOPE_SCREEN_TYPE_INTERNAL || external_display_reported_as_internal() )
+ 		flags |= GAMESCOPE_CONTROL_DISPLAY_FLAG_INTERNAL_DISPLAY;
+ 	if ( pConn->SupportsVRR() )
+ 		flags |= GAMESCOPE_CONTROL_DISPLAY_FLAG_SUPPORTS_VRR;

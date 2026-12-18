@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Smart external-display brightness controller for AYN Odin 2 (Armada OS).
+"""Drive external display brightness from Steam's brightness slider.
 
-Behavior:
-  - Undocked (internal DSI-1 active): resets GAMESCOPE_SDR_INPUT_GAIN to 1.0 and
-    leaves the native backlight untouched.
-  - External monitor with DDC/CI support: adjusts the monitor's real hardware
-    backlight via `ddcutil setvcp 10 <pct>`.
-  - External monitor without DDC/CI (e.g. Odin 2 LT8912B Micro-HDMI): maps
-    brightness (0-100%) to GAMESCOPE_SDR_INPUT_GAIN (0.08-1.00) so the screen
-    can dim smoothly without ever going completely black.
+Steam's slider writes the internal panel backlight. While an external display
+is active, this service follows that value and applies it to the external
+display: through DDC/CI when the monitor answers on a DisplayPort AUX bus,
+otherwise through gamescope's SDR input gain. Internal and external brightness
+are remembered separately and swapped on dock and undock.
 
-CLI usage:
-  odin-ext-brightness set <0-100>   apply immediately and save preference
-  odin-ext-brightness watch         daemon mode (tracks dock/undock + backlight)
+  odin-ext-brightness set <0-100>   set the external brightness once
+  odin-ext-brightness watch         follow the slider (service mode)
 """
 import glob
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import struct
@@ -25,10 +20,84 @@ import subprocess
 import sys
 import time
 
-STATE_FILE = Path.home() / ".config/odin-ext-brightness"
-BACKLIGHT = Path("/sys/class/backlight/backlight/brightness")
-MAX_BACKLIGHT = Path("/sys/class/backlight/backlight/max_brightness")
+BACKLIGHT_DIR = Path("/sys/class/backlight/backlight")
+STATE_DIR = Path.home() / ".local/state/odin-ext-brightness"
 MIN_GAIN = 0.08
+POLL_S = 0.25
+
+
+def read_int(path: Path, default: int | None = None) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def max_backlight() -> int:
+    return max(1, read_int(BACKLIGHT_DIR / "max_brightness", 1023))
+
+
+def backlight() -> int | None:
+    return read_int(BACKLIGHT_DIR / "brightness")
+
+
+def set_backlight(value: int) -> None:
+    session = subprocess.run(
+        ["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1/user/self",
+         "org.freedesktop.login1.User", "Display"],
+        capture_output=True, text=True, check=False,
+    ).stdout.split()
+    if len(session) < 3:
+        return
+    subprocess.run(
+        ["busctl", "call", "org.freedesktop.login1", session[2].strip('"'),
+         "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight",
+         BACKLIGHT_DIR.name, str(max(1, value))],
+        capture_output=True, check=False,
+    )
+
+
+def load_state(name: str) -> int | None:
+    return read_int(STATE_DIR / name)
+
+
+def save_state(name: str, value: int) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / name).write_text(f"{value}\n")
+
+
+def active_external() -> str | None:
+    for path in sorted(glob.glob("/sys/class/drm/card*-HDMI-*") + glob.glob("/sys/class/drm/card*-DP-*")):
+        try:
+            if Path(path, "enabled").read_text().strip() == "enabled":
+                return Path(path).name.split("-", 1)[1]
+        except OSError:
+            pass
+    return None
+
+
+def ddc_bus(connector: str) -> int | None:
+    """DDC/CI bus for a DisplayPort connector; HDMI on this device has none."""
+    if not connector.startswith("DP-") or not shutil.which("ddcutil"):
+        return None
+    for dev in sorted(glob.glob("/sys/class/i2c-dev/i2c-*")):
+        try:
+            if "dp_aux" not in Path(dev, "name").read_text():
+                continue
+        except OSError:
+            continue
+        bus = int(Path(dev).name.split("-")[1])
+        probe = subprocess.run(["ddcutil", "--bus", str(bus), "--brief", "getvcp", "10"],
+                               capture_output=True, timeout=6, check=False)
+        if probe.returncode == 0:
+            return bus
+    return None
+
+
+def xprop_set(atom: str, value: int) -> None:
+    display = steam_display()
+    subprocess.run(["xprop", "-display", display, "-root", "-f", atom, "32c", "-set", atom, str(value)],
+                   capture_output=True, check=False)
 
 
 def steam_display() -> str:
@@ -41,111 +110,85 @@ def steam_display() -> str:
             if b"-rootless" not in args:
                 continue
             for arg in args[1:]:
-                s = arg.decode("ascii", "ignore")
-                if s.startswith(":") and s[1:].isdigit():
-                    found.append((int(s[1:]), s))
+                text = arg.decode("ascii", "ignore")
+                if text.startswith(":") and text[1:].isdigit():
+                    found.append((int(text[1:]), text))
                     break
         except OSError:
             continue
     return min(found)[1] if found else os.environ.get("DISPLAY", ":0")
 
 
-def is_external_active() -> bool:
-    for p in glob.glob("/sys/class/drm/card*-HDMI-*/enabled") + glob.glob("/sys/class/drm/card*-DP-*/enabled"):
-        try:
-            if Path(p).read_text().strip() == "enabled":
-                return True
-        except OSError:
-            pass
-    return False
-
-
-def set_sdr_gain(gain: float) -> None:
+def set_gain(gain: float) -> None:
     gain = max(MIN_GAIN, min(1.0, gain))
-    val = struct.unpack("<I", struct.pack("<f", gain))[0]
-    disp = steam_display()
-    subprocess.run(
-        ["xprop", "-display", disp, "-root", "-f", "GAMESCOPE_SDR_INPUT_GAIN", "32c",
-         "-set", "GAMESCOPE_SDR_INPUT_GAIN", str(val)],
-        capture_output=True, check=False,
-    )
+    xprop_set("GAMESCOPE_SDR_INPUT_GAIN", struct.unpack("<I", struct.pack("<f", gain))[0])
+    # Direct scanout skips the gain, so composite only while dimmed.
+    xprop_set("GAMESCOPE_COMPOSITE_FORCE", 1 if gain < 1.0 else 0)
 
 
-def try_ddc_brightness(pct: int) -> bool:
-    """Use real hardware DDC/CI brightness when the monitor supports it."""
-    if not shutil.which("ddcutil"):
-        return False
-    r = subprocess.run(
-        ["ddcutil", "--brief", "setvcp", "10", str(max(0, min(100, pct)))],
-        capture_output=True, text=True, timeout=4,
-    )
-    return r.returncode == 0
-
-
-def apply_external_pct(pct: int) -> str:
-    pct = max(0, min(100, int(pct)))
-    if not is_external_active():
-        set_sdr_gain(1.0)
-        return "undocked:gain=1.0"
-    if try_ddc_brightness(pct):
-        set_sdr_gain(1.0)
-        return f"ddc:{pct}%"
-    gain = MIN_GAIN + (1.0 - MIN_GAIN) * (pct / 100.0)
-    set_sdr_gain(gain)
-    return f"gain:{gain:.2f}"
-
-
-def load_saved_pct() -> int:
-    try:
-        return max(0, min(100, int(STATE_FILE.read_text().strip())))
-    except (OSError, ValueError):
-        return 100
+def apply_external(fraction: float, bus: int | None) -> str:
+    fraction = max(0.0, min(1.0, fraction))
+    if bus is not None:
+        # Steam's slider curve is close to squared; DDC brightness is perceptual.
+        pct = round(100 * fraction ** 0.5)
+        subprocess.run(["ddcutil", "--bus", str(bus), "--noverify", "setvcp", "10", str(pct)],
+                       capture_output=True, timeout=6, check=False)
+        set_gain(1.0)
+        return f"ddc bus {bus}: {pct}%"
+    gain = MIN_GAIN + (1.0 - MIN_GAIN) * fraction
+    set_gain(gain)
+    return f"gain {gain:.2f}"
 
 
 def watch() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    was_ext = None
-    last_bl = None
-    max_bl = 1023
-    try:
-        max_bl = max(1, int(MAX_BACKLIGHT.read_text().strip()))
-    except (OSError, ValueError):
-        pass
-
+    top = max_backlight()
+    connector = None
+    bus = None
+    last = backlight()
+    first = True
     try:
         while True:
-            ext = is_external_active()
-            if ext != was_ext:
-                was_ext = ext
-                if ext:
-                    res = apply_external_pct(load_saved_pct())
-                    print(f"External display active -> {res}", flush=True)
-                else:
-                    set_sdr_gain(1.0)
-                    print("Undocked -> reset GAMESCOPE_SDR_INPUT_GAIN=1.0", flush=True)
-            if ext and BACKLIGHT.exists():
-                try:
-                    cur = int(BACKLIGHT.read_text().strip())
-                except (OSError, ValueError):
-                    cur = last_bl
-                if last_bl is not None and cur is not None and cur != last_bl:
-                    pct = round(cur * 100 / max_bl)
-                    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                    STATE_FILE.write_text(f"{pct}\n")
-                    res = apply_external_pct(pct)
-                    print(f"Backlight slider -> {pct}% ({res})", flush=True)
-                last_bl = cur
-            time.sleep(1.5)
+            now = active_external()
+            if now != connector:
+                if now and not connector:
+                    # Started while docked: the backlight already holds the external value.
+                    if last is not None and not first:
+                        save_state("internal", last)
+                    bus = ddc_bus(now)
+                    saved = load_state("external")
+                    if saved is not None and saved != last:
+                        set_backlight(saved)
+                        last = saved
+                    print(f"{now} active -> {apply_external((last or top) / top, bus)}", flush=True)
+                elif connector and not now:
+                    set_gain(1.0)
+                    bus = None
+                    saved = load_state("internal")
+                    if saved is not None:
+                        set_backlight(saved)
+                        last = saved
+                    print("internal panel active -> gain 1.0", flush=True)
+                connector = now
+            current = backlight()
+            if connector and current is not None and current != last:
+                save_state("external", current)
+                print(f"slider -> {apply_external(current / top, bus)}", flush=True)
+            last = current
+            first = False
+            time.sleep(POLL_S)
     finally:
-        set_sdr_gain(1.0)
+        set_gain(1.0)
 
 
 def main() -> None:
     if len(sys.argv) >= 3 and sys.argv[1] == "set":
         pct = max(0, min(100, int(sys.argv[2])))
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(f"{pct}\n")
-        print(apply_external_pct(pct))
+        connector = active_external()
+        if not connector:
+            print("no external display active")
+            return
+        print(apply_external(pct / 100, ddc_bus(connector)))
     else:
         watch()
 

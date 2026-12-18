@@ -1,7 +1,8 @@
 [Unit]
-Description=Odin 2 smart external display brightness (DDC/CI or Gamescope SDR gain)
+Description=External display brightness from Steam's slider (DDC/CI or gamescope gain)
 PartOf=gamescope-session-plus@steam.service
 After=gamescope-session-plus@steam.service
+ConditionPathExists=/sys/class/backlight/backlight
 
 [Service]
 ExecStart=/usr/bin/python3 -u /usr/bin/odin-ext-brightness watch
