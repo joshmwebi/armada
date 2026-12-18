@@ -1,0 +1,3 @@
+# Valve Steam Controller (BT) exposes HID_ID 0005:0000:0000 over BLE; match by name so Steam Input can open hidraw
+SUBSYSTEM=="hidraw", KERNELS=="0005:*", ENV{HID_NAME}=="Steam Ctrl (BT)*", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0005:*", ATTRS{name}=="Steam Ctrl (BT)*", MODE="0660", GROUP="input", TAG+="uaccess"

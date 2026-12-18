@@ -1,0 +1,13 @@
+[Unit]
+Description=Odin 2 on-time frames while a game is open
+After=armada-powerd.service
+ConditionPathExists=/sys/kernel/debug/sched/features
+
+[Service]
+ExecStart=/usr/bin/python3 -u /etc/odin-game.py
+ExecStopPost=/usr/bin/python3 /etc/odin-game.py restore
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
