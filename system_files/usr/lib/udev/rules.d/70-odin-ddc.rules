@@ -1,0 +1,2 @@
+# DDC/CI over DisplayPort AUX for odin-ext-brightness.
+SUBSYSTEM=="i2c-dev", ATTR{name}=="dpu_dp_aux", TAG+="uaccess"

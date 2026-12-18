@@ -55,6 +55,11 @@ fi
 # Show VRR controls in Steam
 export STEAM_GAMESCOPE_VRR_SUPPORTED=1
 
+# odin-ext-brightness dims external displays, so keep Steam's brightness slider.
+if [[ -e /usr/bin/odin-ext-brightness && -d /sys/class/backlight/backlight ]]; then
+    export GAMESCOPE_EXTERNAL_BRIGHTNESS_SLIDER=1
+fi
+
 # Enable Mangoapp
 export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
 export STEAM_USE_MANGOAPP=1
