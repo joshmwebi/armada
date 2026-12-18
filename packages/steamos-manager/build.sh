@@ -19,7 +19,11 @@ cp /work/steamos-manager.spec ~/rpmbuild/SPECS/
 sed -i "s/^Version:.*/Version:        ${VERSION}/" ~/rpmbuild/SPECS/steamos-manager.spec
 cp /work/patches/*.patch ~/rpmbuild/SOURCES/
 cp /work/platform.toml /work/devices/*.toml ~/rpmbuild/SOURCES/
-spectool -g -R --define "commit ${COMMIT}" ~/rpmbuild/SPECS/steamos-manager.spec
+if ! spectool -g -R --define "commit ${COMMIT}" ~/rpmbuild/SPECS/steamos-manager.spec; then
+    git clone --filter=blob:none https://gitlab.steamos.cloud/holo/steamos-manager.git /tmp/steamos-manager-src
+    git -C /tmp/steamos-manager-src archive --format=tar.gz --prefix="steamos-manager-${COMMIT}/" "${COMMIT}" \
+        -o ~/rpmbuild/SOURCES/steamos-manager-${COMMIT}.tar.gz
+fi
 dnf -y builddep --define "commit ${COMMIT}" ~/rpmbuild/SPECS/steamos-manager.spec
 rpmbuild -bb --define "commit ${COMMIT}" ~/rpmbuild/SPECS/steamos-manager.spec
 cp ~/rpmbuild/RPMS/*/steamos-manager-[0-9]*.armada.*.rpm /work/out/
