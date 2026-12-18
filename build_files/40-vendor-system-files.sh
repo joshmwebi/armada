@@ -123,6 +123,10 @@ systemctl enable armada-splash-stall.service
 systemctl enable armada-splash-early.service
 systemctl enable armada-splash-reboot-screen.service
 systemctl enable armada-splash-poweroff-screen.service
+systemctl enable odin-game.service
+systemctl enable odin-hdmi-edid.service
+systemctl --global enable odin-menu.service
+systemctl --global enable odin-ext-brightness.service
 
 # logind's "reboot implies set-wall-message" annotation lets Steam re-enable
 # the reboot wall past the deny rule; the pre-check fails loud on a reformat.
