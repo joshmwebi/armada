@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Smart external-display brightness controller for AYN Odin 2 (Armada OS).
+
+Behavior:
+  - Undocked (internal DSI-1 active): resets GAMESCOPE_SDR_INPUT_GAIN to 1.0 and
+    leaves the native backlight untouched.
+  - External monitor with DDC/CI support: adjusts the monitor's real hardware
+    backlight via `ddcutil setvcp 10 <pct>`.
+  - External monitor without DDC/CI (e.g. Odin 2 LT8912B Micro-HDMI): maps
+    brightness (0-100%) to GAMESCOPE_SDR_INPUT_GAIN (0.08-1.00) so the screen
+    can dim smoothly without ever going completely black.
+
+CLI usage:
+  odin-ext-brightness set <0-100>   apply immediately and save preference
+  odin-ext-brightness watch         daemon mode (tracks dock/undock + backlight)
+"""
+import glob
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+STATE_FILE = Path.home() / ".config/odin-ext-brightness"
+BACKLIGHT = Path("/sys/class/backlight/backlight/brightness")
+MAX_BACKLIGHT = Path("/sys/class/backlight/backlight/max_brightness")
+MIN_GAIN = 0.08
+
+
+def steam_display() -> str:
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid() or (proc / "comm").read_text().strip() != "Xwayland":
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if b"-rootless" not in args:
+                continue
+            for arg in args[1:]:
+                s = arg.decode("ascii", "ignore")
+                if s.startswith(":") and s[1:].isdigit():
+                    found.append((int(s[1:]), s))
+                    break
+        except OSError:
+            continue
+    return min(found)[1] if found else os.environ.get("DISPLAY", ":0")
+
+
+def is_external_active() -> bool:
+    for p in glob.glob("/sys/class/drm/card*-HDMI-*/enabled") + glob.glob("/sys/class/drm/card*-DP-*/enabled"):
+        try:
+            if Path(p).read_text().strip() == "enabled":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def set_sdr_gain(gain: float) -> None:
+    gain = max(MIN_GAIN, min(1.0, gain))
+    val = struct.unpack("<I", struct.pack("<f", gain))[0]
+    disp = steam_display()
+    subprocess.run(
+        ["xprop", "-display", disp, "-root", "-f", "GAMESCOPE_SDR_INPUT_GAIN", "32c",
+         "-set", "GAMESCOPE_SDR_INPUT_GAIN", str(val)],
+        capture_output=True, check=False,
+    )
+
+
+def try_ddc_brightness(pct: int) -> bool:
+    """Use real hardware DDC/CI brightness when the monitor supports it."""
+    if not shutil.which("ddcutil"):
+        return False
+    r = subprocess.run(
+        ["ddcutil", "--brief", "setvcp", "10", str(max(0, min(100, pct)))],
+        capture_output=True, text=True, timeout=4,
+    )
+    return r.returncode == 0
+
+
+def apply_external_pct(pct: int) -> str:
+    pct = max(0, min(100, int(pct)))
+    if not is_external_active():
+        set_sdr_gain(1.0)
+        return "undocked:gain=1.0"
+    if try_ddc_brightness(pct):
+        set_sdr_gain(1.0)
+        return f"ddc:{pct}%"
+    gain = MIN_GAIN + (1.0 - MIN_GAIN) * (pct / 100.0)
+    set_sdr_gain(gain)
+    return f"gain:{gain:.2f}"
+
+
+def load_saved_pct() -> int:
+    try:
+        return max(0, min(100, int(STATE_FILE.read_text().strip())))
+    except (OSError, ValueError):
+        return 100
+
+
+def watch() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    was_ext = None
+    last_bl = None
+    max_bl = 1023
+    try:
+        max_bl = max(1, int(MAX_BACKLIGHT.read_text().strip()))
+    except (OSError, ValueError):
+        pass
+
+    try:
+        while True:
+            ext = is_external_active()
+            if ext != was_ext:
+                was_ext = ext
+                if ext:
+                    res = apply_external_pct(load_saved_pct())
+                    print(f"External display active -> {res}", flush=True)
+                else:
+                    set_sdr_gain(1.0)
+                    print("Undocked -> reset GAMESCOPE_SDR_INPUT_GAIN=1.0", flush=True)
+            if ext and BACKLIGHT.exists():
+                try:
+                    cur = int(BACKLIGHT.read_text().strip())
+                except (OSError, ValueError):
+                    cur = last_bl
+                if last_bl is not None and cur is not None and cur != last_bl:
+                    pct = round(cur * 100 / max_bl)
+                    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    STATE_FILE.write_text(f"{pct}\n")
+                    res = apply_external_pct(pct)
+                    print(f"Backlight slider -> {pct}% ({res})", flush=True)
+                last_bl = cur
+            time.sleep(1.5)
+    finally:
+        set_sdr_gain(1.0)
+
+
+def main() -> None:
+    if len(sys.argv) >= 3 and sys.argv[1] == "set":
+        pct = max(0, min(100, int(sys.argv[2])))
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(f"{pct}\n")
+        print(apply_external_pct(pct))
+    else:
+        watch()
+
+
+if __name__ == "__main__":
+    main()
