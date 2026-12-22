@@ -71,6 +71,8 @@ refreshes per minute, as well as higher average FPS.
 | Frame timing | `odin-game` service: shorter CPU time slices with a precise timer, display kernel workers at top priority, light CPU sleep only, while a game is open | Frames were late because of scheduler delays and slow wakeups from deep sleep |
 | Core layout | Games stay on the fast cores (3-7); system services and Steam helpers move to the slow cores (0-2) while a game runs | Keeps background work from stealing time from the game |
 | Menus | `odin-menu` user service: Gamescope and the Steam menu renderer run on fast cores | Steam menus stuttered when these threads landed on slow cores |
+| Menus over a game | Opening a Steam menu moves Steam to the fast cores at once, and Steam draws on a high-priority GPU queue so it can cut in front of game frames | Steam shared a GPU queue with the game and sat on the slow cores: about 36 FPS with freezes up to 250 ms. Now about 59 FPS. The game loses about 9% FPS while a menu is being scrolled |
+| Background load | Xalia stops once a game is drawing; `armada-powerd` no longer broadcasts fan and temperature | Xalia polls 1,800 times a second. Proton re-lists all ~130 partitions on every status broadcast, which cost 4-9% of a core |
 | HDMI | Kernel patch for the Odin 2 LT8912B HDMI bridge, plus an EDID service | Fixes 1080p60 output on external displays |
 | External brightness | `odin-ext-brightness`: real backlight control over DDC/CI, or smooth dimming on displays without it | The brightness slider did nothing on an external monitor |
 | Controllers | udev rule for the Steam Controller over Bluetooth | Not detected without it |

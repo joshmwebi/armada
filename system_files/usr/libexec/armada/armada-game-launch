@@ -525,6 +525,12 @@ def main():
         except Exception as exc:
             print(f"armada-game-launch: plugin wrappers skipped: {exc}", file=sys.stderr)
 
+    # Steam's own menus draw on a high-priority GPU queue (see
+    # 40-odin-menu-gpu-priority.conf) so
+    # they can cut in front of a game. Games must not inherit that.
+    if os.environ.get("FD_MESA_DEBUG") == "hiprio":
+        del os.environ["FD_MESA_DEBUG"]
+
     game_id = appid()
     settings = {}
     try:

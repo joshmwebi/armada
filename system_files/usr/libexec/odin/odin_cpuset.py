@@ -55,6 +55,7 @@ __all__ = [
     "EXEMPT_SLICE",
     "EXEMPT_SERVICES",
     "UNTOUCHABLE_COMMS",
+    "STEAM_COMMS",
     "ProcInfo",
     "render_exempt_slice_dropin",
     "classify_processes",
@@ -118,6 +119,9 @@ UNTOUCHABLE_COMMS = frozenset(
     }
 )
 
+#: Steam client and its Chromium helpers (menus, overlay, notifications).
+STEAM_COMMS = frozenset({"steam", "steamwebhelper"})
+
 #: comm of the Steam launch wrapper that roots the game process tree, and
 #: the cmdline marker that distinguishes game launches from other reaper use.
 GAME_ROOT_COMM = "reaper"
@@ -135,11 +139,6 @@ class ProcInfo:
 
     ``start_time`` mirrors field 22 of ``/proc/<pid>/stat`` (clock ticks
     since boot) so the daemon can detect PID reuse between scans.
-
-    ``has_compositor`` is not a raw /proc field: the daemon computes it
-    (e.g. via ``wmctrl``/Wayland inspection) and marks the steamwebhelper
-    instance that renders the Steam overlay. Only the one owning daemon may
-    act on it (see module docstring ownership rule).
     """
 
     pid: int
@@ -147,7 +146,6 @@ class ProcInfo:
     comm: str
     cmdline: str
     cgroup: str
-    has_compositor: bool = False
     tids: tuple = ()
     start_time: int = 0
 
@@ -237,13 +235,13 @@ def classify_processes(
        the session immediately falls out of the map.
     2. **Display/audio/input** (``comm`` in :data:`UNTOUCHABLE_COMMS`) ->
        omitted, left untouched.
-    3. **Steam overlay renderer** (``comm == "steamwebhelper"`` and
-       ``has_compositor``) -> ``FAST_CORES`` when ``overlay_open`` is True,
-       else ``SLOW_CORES``. Only the one owning daemon may act on this
-       (module docstring ownership rule) -- ``odin-menu.py`` must not race it.
-    4. **Steam background** (``comm == "steam"``, or any other
-       steamwebhelper) -> ``SLOW_CORES``.
-    5. Anything else inside the session -> omitted (conservatively untouched;
+    3. **Steam** (:data:`STEAM_COMMS`) -> ``SLOW_CORES`` while playing,
+       ``FAST_CORES`` while a Steam menu is open over the game. All of
+       steamwebhelper moves, not only the renderer: Chromium draws through a
+       separate GPU process, and leaving that behind keeps the menu slow.
+       Only the one owning daemon may act on this (module docstring
+       ownership rule) -- ``odin-menu.py`` must not race it.
+    4. Anything else inside the session -> omitted (conservatively untouched;
        it inherits whatever the session/slice policy gives it).
 
     Note: rule 1 wins over rule 2, so a display comm that happens to be a
@@ -277,13 +275,8 @@ def classify_processes(
             result[p.pid] = FAST_CORES
         elif p.comm in UNTOUCHABLE_COMMS:
             continue  # display/audio/input: leave untouched
-        elif p.comm == "steamwebhelper":
-            if p.has_compositor:
-                result[p.pid] = FAST_CORES if overlay_open else SLOW_CORES
-            else:
-                result[p.pid] = SLOW_CORES
-        elif p.comm == "steam":
-            result[p.pid] = SLOW_CORES
+        elif p.comm in STEAM_COMMS:
+            result[p.pid] = FAST_CORES if overlay_open else SLOW_CORES
         # Any other process in the session is left out on purpose.
     return result
 
