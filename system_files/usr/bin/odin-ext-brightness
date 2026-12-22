@@ -24,6 +24,7 @@ BACKLIGHT_DIR = Path("/sys/class/backlight/backlight")
 STATE_DIR = Path.home() / ".local/state/odin-ext-brightness"
 MIN_GAIN = 0.003
 POLL_S = 0.25
+REASSERT_S = 60  # Steam sets its own gain while it starts
 
 
 def read_int(path: Path, default: int | None = None) -> int | None:
@@ -159,18 +160,23 @@ def watch() -> None:
     first = True
     compositor = gamescope_pid()
     tick = 0
+    reassert_until = time.monotonic() + REASSERT_S
     try:
         while True:
             tick += 1
             if tick % 8 == 0:
                 # A restarted gamescope comes up with the gain and composite atoms reset.
-                pid = gamescope_pid()
+                # Scan /proc only when the known one is gone.
+                pid = compositor if compositor and Path(f"/proc/{compositor}").exists() else gamescope_pid()
                 if pid != compositor:
                     compositor = pid
+                    reassert_until = time.monotonic() + REASSERT_S
                     if connector and pid and last is not None:
                         time.sleep(3)
                         print(f"gamescope restarted -> {apply_external(last / top, bus)}", flush=True)
-            now = active_external()
+                elif connector and bus is None and last is not None and time.monotonic() < reassert_until:
+                    apply_external(last / top, bus)
+            now = active_external() if tick % 4 == 0 or first else connector
             if now != connector:
                 if now and not connector:
                     # Started while docked: the backlight already holds the external value.

@@ -461,6 +461,12 @@ def main():
     # set. Keep Armada's default clean while preserving an explicit user HUD.
     os.environ.setdefault("DXVK_HUD", "none")
 
+    # Steam's own menus draw on a high-priority GPU queue (see
+    # 40-odin-menu-gpu-priority.conf) so
+    # they can cut in front of a game. Games must not inherit that.
+    if os.environ.get("FD_MESA_DEBUG") == "hiprio":
+        del os.environ["FD_MESA_DEBUG"]
+
     game_id = appid()
     settings = {}
     try:

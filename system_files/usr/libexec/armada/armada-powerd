@@ -69,9 +69,15 @@ XML = f"""
     <property name="AvailableCpuScalingGovernors" type="as" access="read"/>
     <property name="CpuScalingGovernor" type="s" access="readwrite"/>
     <property name="FanMode" type="s" access="read"/>
-    <property name="FanPwm" type="u" access="read"/>
-    <property name="FanRpm" type="u" access="read"/>
-    <property name="Temperature" type="u" access="read"/>
+    <property name="FanPwm" type="u" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="false"/>
+    </property>
+    <property name="FanRpm" type="u" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="false"/>
+    </property>
+    <property name="Temperature" type="u" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="false"/>
+    </property>
   </interface>
   <interface name="{IFACE_PROFILE}">
     <property name="AvailablePerformanceProfiles" type="as" access="read"/>
@@ -1012,14 +1018,8 @@ class ArmadaPower:
                 self.last_pwm = clamp(next_pwm, 0, settings["max_pwm"])
 
             write_text(self.fan_pwm, self.last_pwm)
-            if self.connection:
-                self.emit_properties(
-                    {
-                        "FanPwm": GLib.Variant("u", self.last_pwm),
-                        "FanRpm": GLib.Variant("u", self.fan_rpm_value()),
-                        "Temperature": GLib.Variant("u", temp),
-                    }
-                )
+            # No change signal: fan and temperature move every few seconds, nothing
+            # listens, and Proton re-lists every disk on any PropertiesChanged.
             sd_notify("WATCHDOG=1")
         except Exception as exc:
             print(f"armada-powerd: fan tick failed: {exc}", file=sys.stderr)
