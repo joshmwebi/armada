@@ -1,0 +1,20 @@
+diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_formats.cc
+index d750f10..6ae4ce9 100644
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -650,8 +650,14 @@ tu_get_image_format_properties(
+                         VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))) {
+       sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+ 
++      /* 8x is far slower than 4x on a740 at 1080p, and games auto-select it.
++       * Hide it unless TU_MAX_MSAA=8 is set.
++       */
++      const char *max_msaa = getenv("TU_MAX_MSAA");
++      const bool allow_8x = max_msaa && atoi(max_msaa) >= 8;
++
+       /* a7xx supports 8x MSAA except for 128-bit formats. */
+-      if (physical_device->info->chip >= A7XX &&
++      if (allow_8x && physical_device->info->chip >= A7XX &&
+           vk_format_get_blocksizebits(info->format) <= 64)
+          sampleCounts |= VK_SAMPLE_COUNT_8_BIT;
+    }

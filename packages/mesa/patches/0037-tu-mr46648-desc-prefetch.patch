@@ -1,0 +1,216 @@
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 5247f88..04d64ba 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -501,6 +501,33 @@ struct fd_dev_info {
+        */
+       bool prefetch_sam_helpers_quirk;
+ 
++      /* How many descriptors of each kind (texture/SSBO, sampler/UBO) ir3 may
++       * prefetch in the preamble of a fragment shader, of a shader of any
++       * other stage, and of a binning VS (which runs without a FS, so it
++       * can prefetch more).
++       *
++       * How we think descriptor caching behaves (A7XX+):
++       *
++       *    sample(set, index):                  // in any shader stage
++       *       desc = l1_desc_cache[type].lookup(set.address, index)
++       *       if not found:
++       *          desc = l2_state_cache.lookup(...)    // A750+ only
++       *          if not found:
++       *             desc = memory.read(...)           // slow
++       *          l1_desc_cache[type].insert(desc)
++       *       return fetch_texels(desc)
++       *
++       * l1_desc_cache: 32 texture/SSBO, 32 sampler/UBO
++       *                (on A7XX gen1 it's probably 16 tex/SSBO, 16 sampler/UBO).
++       * l2_state_cache: shared by all descriptor types.
++       *
++       * The compiler doesn't know which shaders run together, so each stage
++       * gets a fixed limit.
++       */
++      uint32_t max_desc_prefetches_fs;
++      uint32_t max_desc_prefetches_non_fs;
++      uint32_t max_desc_prefetches_binning_vs;
++
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
+    } props;
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index b7fec4c..57d38e5 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -848,6 +848,11 @@ a7xx_base = GPUProps(
+ 
+         prefetch_sam_helpers_quirk = True,
+ 
++        # Measured on a740, a750 and a830.
++        max_desc_prefetches_fs = 16,
++        max_desc_prefetches_non_fs = 16,
++        max_desc_prefetches_binning_vs = 32,
++
+         QCTDD10204462 = True,
+         QCTDD11147232 = True,
+         QCTDD11183148 = True,
+@@ -857,6 +862,10 @@ a7xx_gen1 = GPUProps(
+         # Early preambles make shader output flicker on gen1.
+         has_early_preamble = False,
+         supports_uav_ubwc = True,
++        # Measured on a725.
++        max_desc_prefetches_fs = 4,
++        max_desc_prefetches_non_fs = 8,
++        max_desc_prefetches_binning_vs = 16,
+         enable_tp_ubwc_flag_hint = True,
+         reading_shading_rate_requires_smask_quirk = True,
+         QCTDD08407086 = True,
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 53bce13..2b1f0f5 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -591,6 +591,7 @@ is_descriptor_prefetchable(nir_def *desc)
+ }
+ 
+ 
++/* Upper bound of fd_dev_info::props.max_desc_prefetches_*. */
+ #define MAX_PREFETCHES 32
+ 
+ struct prefetches {
+@@ -618,6 +619,7 @@ add_prefetch(struct prefetches *prefetches, nir_def *def)
+ 
+ struct prefetch_state {
+    struct prefetches tex, sampler;
++   unsigned max_prefetches;
+ };
+ 
+ static bool
+@@ -656,7 +658,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+       bool tex_already_prefetched = is_already_prefetched(&state->tex, descs[0]);
+ 
+       if (!tex_already_prefetched &&
+-          state->tex.num_prefetches == MAX_PREFETCHES)
++          state->tex.num_prefetches == state->max_prefetches)
+          return false;
+ 
+       assert(texture_index >= 0);
+@@ -665,7 +667,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+             is_already_prefetched(&state->sampler, descs[1]);
+ 
+          if (!sampler_already_prefetched &&
+-             state->sampler.num_prefetches == MAX_PREFETCHES)
++             state->sampler.num_prefetches == state->max_prefetches)
+             return false;
+ 
+          if (tex_already_prefetched && sampler_already_prefetched)
+@@ -687,15 +689,20 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+    } else {
+       assert(instr->type == nir_instr_type_intrinsic);
+ 
+-      if (state->tex.num_prefetches == MAX_PREFETCHES)
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++      /* UBO descriptors share the cache with sampler descriptors. */
++      struct prefetches *prefetches =
++         intrin->intrinsic == nir_intrinsic_load_ubo ? &state->sampler
++                                                     : &state->tex;
++
++      if (prefetches->num_prefetches == state->max_prefetches)
+          return false;
+ 
+-      if (is_already_prefetched(&state->tex, descs[0]))
++      if (is_already_prefetched(prefetches, descs[0]))
+          return false;
+ 
+-      add_prefetch(&state->tex, descs[0]);
++      add_prefetch(prefetches, descs[0]);
+ 
+-      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+       if (intrin->intrinsic == nir_intrinsic_load_ubo)
+          nir_prefetch_ubo_ir3(b, descs[0], .access = access);
+       else
+@@ -726,6 +733,18 @@ bool
+ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+    const struct ir3_const_state *const_state = ir3_const_state(v);
++   const struct fd_dev_info *info = v->compiler->info;
++
++   unsigned max_prefetches;
++   if (v->binning_pass)
++      max_prefetches = info->props.max_desc_prefetches_binning_vs;
++   else if (v->type == MESA_SHADER_FRAGMENT)
++      max_prefetches = info->props.max_desc_prefetches_fs;
++   else
++      max_prefetches = info->props.max_desc_prefetches_non_fs;
++   assert(max_prefetches <= MAX_PREFETCHES);
++   if (max_prefetches == 0)
++      return false;
+ 
+    nir_function_impl *main = nir_shader_get_entrypoint(nir);
+    struct set instr_set;
+@@ -734,7 +753,9 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+    nir_function_impl *preamble = main->preamble ? main->preamble->impl : NULL;
+    nir_builder b;
+    bool progress = false;
+-   struct prefetch_state state = {};
++   struct prefetch_state state = {
++      .max_prefetches = max_prefetches,
++   };
+ 
+    nir_def **preamble_defs =
+       calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
+@@ -838,8 +859,8 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+          progress |= emit_descriptor_prefetch(&b, instr, preamble_descs, &state,
+                                               is_speculatable);
+ 
+-         if (state.sampler.num_prefetches == MAX_PREFETCHES &&
+-             state.tex.num_prefetches == MAX_PREFETCHES)
++         if (state.sampler.num_prefetches == state.max_prefetches &&
++             state.tex.num_prefetches == state.max_prefetches)
+             goto finished;
+       }
+    }
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index f220400..28e4be7 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -53,6 +53,11 @@ emit_load_state(struct tu_cs *cs, unsigned opcode, enum a6xx_state_type st,
+    tu_cs_emit_qw(cs, offset | (base << 28));
+ }
+ 
++/* Combined image samplers need two CP_LOAD_STATE6 packets per array element and stage, and each packet costs CP time,
++ * so we have to put some limit to reduce CP overhead. From tests preloading more than 16 is never beneficial.
++ */
++#define TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE 16
++
+ static unsigned
+ tu6_load_state_size(struct tu_pipeline *pipeline,
+                     struct tu_pipeline_layout *layout)
+@@ -98,7 +103,7 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
+             /* Because of how we pack combined images and samplers, we
+              * currently can't use one packet for the whole array.
+              */
+-            count = stage_count * binding->array_size * 2;
++            count = stage_count * MIN2(binding->array_size, TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE) * 2;
+             break;
+          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+          case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+@@ -125,6 +130,10 @@ tu6_emit_load_state(struct tu_device *device,
+    struct tu_cs cs;
+    tu_cs_begin_sub_stream(&pipeline->cs, size, &cs);
+ 
++   unsigned combined_samplers_budget[MESA_SHADER_STAGES];
++   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
++      combined_samplers_budget[s] = TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE;
++
+    for (unsigned i = 0; i < layout->num_sets; i++) {
+       /* From 13.2.7. Descriptor Set Binding:
+        *
+@@ -226,7 +235,9 @@ tu6_emit_load_state(struct tu_device *device,
+                /* TODO: We could emit less CP_LOAD_STATE6 if we used
+                 * struct-of-arrays instead of array-of-structs.
+                 */
+-               for (unsigned i = 0; i < count; i++) {
++               unsigned num = MIN2(count, combined_samplers_budget[stage]);
++               combined_samplers_budget[stage] -= num;
++               for (unsigned i = 0; i < num; i++) {
+                   unsigned tex_offset = offset + 2 * i * FDL6_TEX_CONST_DWORDS;
+                   unsigned sam_offset = offset + (2 * i + 1) * FDL6_TEX_CONST_DWORDS;
+                   emit_load_state(&cs, tu6_stage2opcode(stage),

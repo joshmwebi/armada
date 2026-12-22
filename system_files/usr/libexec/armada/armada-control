@@ -641,14 +641,30 @@ def action_set_bottom_screen_enabled(request):
     return {"enabled": bottom_screen_enabled()}
 
 
+def _gamescope_display():
+    user = os.environ.get("ARMADA_SESSION_USER", "armada")
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+        env_path = Path(f"/run/user/{uid}/gamescope-environment")
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("DISPLAY="):
+                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    except (OSError, KeyError):
+        pass
+    return ":0"
+
+
 def action_set_companion_locked(request):
     locked = request.get("locked")
     if not isinstance(locked, bool):
         raise ValueError("invalid companion locked state")
     # gamescope sleeps the bottom screen and drops its touch while this is set.
+    disp = _gamescope_display()
     subprocess.run(
         session_user_command(
-            "DISPLAY=:0", "/usr/bin/xprop", "-root",
+            f"DISPLAY={disp}", "/usr/bin/xprop", "-root",
             "-f", "GAMESCOPE_COMPANION_LOCKED", "32c",
             "-set", "GAMESCOPE_COMPANION_LOCKED", str(int(locked)),
         ),
