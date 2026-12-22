@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Tue, 22 Dec 2026 16:30:00 -0600
+Subject: [PATCH] tu: add TU_FORCE_VRS to shade 3D geometry at a coarse rate
+
+Few games use variable-rate shading themselves, and games limited by
+fragment shading gain a lot from it. TU_FORCE_VRS=2x2, 2x1 or 1x2 turns
+it on for applications that do not set a rate.
+
+The last vertex shader outputs a 2x2 rate for vertices with w != 1, so UI
+and full-screen passes keep the full rate, as with RADV_FORCE_VRS. Draws
+whose fragment shader discards, reads gl_FragCoord or runs per sample
+also keep the full rate. The variable only changes draw state, never the
+compiled shaders, so shaders that Steam precompiles without it are used
+either way.
+
+Pipelines with a geometry or tessellation shader are left alone.
+---
+ 7 files changed, 132 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir_lower_shading_rate.c b/src/freedreno/ir3/ir3_nir_lower_shading_rate.c
+index fad81e4..190405d 100644
+--- a/src/freedreno/ir3/ir3_nir_lower_shading_rate.c
++++ b/src/freedreno/ir3/ir3_nir_lower_shading_rate.c
+@@ -64,6 +64,25 @@ nir_lower_primitive_shading_rate(nir_builder *b, nir_intrinsic_instr *intr,
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
++   /* A choice between two constants does not need the table. */
++   nir_scalar rate = nir_scalar_resolved(intr->src[0].ssa, 0);
++   if (nir_scalar_is_alu(rate) && nir_scalar_alu_op(rate) == nir_op_bcsel) {
++      nir_scalar a = nir_scalar_chase_alu_src(rate, 1);
++      nir_scalar c = nir_scalar_chase_alu_src(rate, 2);
++      if (nir_scalar_is_const(a) && nir_scalar_is_const(c) &&
++          nir_scalar_as_uint(a) < ARRAY_SIZE(vk_to_hw_shading_rate_lut) &&
++          nir_scalar_as_uint(c) < ARRAY_SIZE(vk_to_hw_shading_rate_lut)) {
++         nir_def *cond =
++            nir_mov_scalar(b, nir_scalar_chase_alu_src(rate, 0));
++         nir_src_rewrite(
++            &intr->src[0],
++            nir_bcsel(b, cond,
++                      nir_imm_int(b, vk_to_hw_shading_rate_lut[nir_scalar_as_uint(a)]),
++                      nir_imm_int(b, vk_to_hw_shading_rate_lut[nir_scalar_as_uint(c)])));
++         return true;
++      }
++   }
++
+    nir_deref_instr *lut = create_lut(b, vk_to_hw_shading_rate_lut,
+                                     ARRAY_SIZE(vk_to_hw_shading_rate_lut),
+                                     "vk_to_hw_shading_rate_lut");
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index cf4afaa..4f2b263 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5768,7 +5768,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    if (pipeline->program.writes_shading_rate !=
+           cmd->state.pipeline_writes_shading_rate ||
+        pipeline->program.reads_shading_rate !=
+-          cmd->state.pipeline_reads_shading_rate) {
++          cmd->state.pipeline_reads_shading_rate ||
++       pipeline->program.force_vrs != cmd->state.pipeline_force_vrs) {
++      cmd->state.pipeline_force_vrs = pipeline->program.force_vrs;
+       cmd->state.pipeline_writes_shading_rate =
+          pipeline->program.writes_shading_rate;
+       cmd->state.pipeline_reads_shading_rate =
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 14c38d7..4b289c7 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -632,6 +632,7 @@ struct tu_cmd_state
+    VkImageAspectFlags pipeline_feedback_loops;
+    bool pipeline_writes_shading_rate;
+    bool pipeline_reads_shading_rate;
++   bool pipeline_force_vrs;
+    bool pipeline_accesses_smask;
+ 
+    bool pipeline_blend_lrz, pipeline_bandwidth, pipeline_disable_fs;
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 28e4be7..68f9598 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2463,8 +2463,13 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+       (prog->per_view_viewport &&
+        !dev->vk.enabled_features.multiviewPerViewViewports) ||
+       prog->per_layer_viewport;
+-   prog->writes_shading_rate = last_variant->writes_shading_rate;
++   prog->writes_shading_rate =
++      last_variant->writes_shading_rate && !last_shader->force_vrs_output;
+    prog->reads_shading_rate = fs->reads_shading_rate;
++   /* Discards make coarse edges, and post-processing reads gl_FragCoord. */
++   prog->force_vrs = last_shader->force_vrs_output && !fs->has_kill &&
++                     !fs->fragcoord_compmask && !fs->sample_shading &&
++                     !fs->reads_shading_rate;
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_vertex_input_state[] = {
+@@ -3848,13 +3853,33 @@ static const enum mesa_vk_dynamic_graphics_state tu_fragment_shading_rate_state[
+    MESA_VK_DYNAMIC_FSR,
+ };
+ 
++/* TU_FORCE_VRS=2x2|2x1|1x2 shades 3D geometry at that rate in apps that do
++ * not use VRS. Any other value leaves it off.
++ */
++static VkExtent2D
++tu_force_vrs_rate(void)
++{
++   static const VkExtent2D rate = [] {
++      const char *env = getenv("TU_FORCE_VRS");
++      if (env && !strcmp(env, "2x2"))
++         return VkExtent2D { 2, 2 };
++      if (env && !strcmp(env, "2x1"))
++         return VkExtent2D { 2, 1 };
++      if (env && !strcmp(env, "1x2"))
++         return VkExtent2D { 1, 2 };
++      return VkExtent2D { 1, 1 };
++   }();
++   return rate;
++}
++
+ template <chip CHIP>
+ static unsigned
+ tu6_fragment_shading_rate_size(struct tu_device *dev,
+                                const vk_fragment_shading_rate_state *fsr,
+                                bool enable_att_fsr,
+                                bool enable_prim_fsr,
+-                               bool fs_reads_fsr)
++                               bool fs_reads_fsr,
++                               bool force_vrs)
+ {
+    return 6;
+ }
+@@ -3865,8 +3890,21 @@ tu6_emit_fragment_shading_rate(struct tu_cs *cs,
+                                const vk_fragment_shading_rate_state *fsr,
+                                bool enable_att_fsr,
+                                bool enable_prim_fsr,
+-                               bool fs_reads_fsr)
++                               bool fs_reads_fsr,
++                               bool force_vrs)
+ {
++   const VkExtent2D force_rate = tu_force_vrs_rate();
++   vk_fragment_shading_rate_state forced_fsr;
++   if (force_vrs && force_rate.width * force_rate.height > 1 &&
++       !enable_att_fsr &&
++       (!fsr || vk_fragment_shading_rate_is_disabled(fsr))) {
++      forced_fsr.fragment_size = force_rate;
++      forced_fsr.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR;
++      forced_fsr.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++      fsr = &forced_fsr;
++      enable_prim_fsr = true;
++   }
++
+    /* gl_ShadingRateEXT don't read 1x1 value with null config, so
+     * if it is read - we have to emit the config.
+     */
+@@ -4141,7 +4179,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+                       builder->graphics_state.fsr,
+                       has_fsr_att,
+                       pipeline->program.writes_shading_rate,
+-                      pipeline->program.reads_shading_rate);
++                      pipeline->program.reads_shading_rate,
++                      pipeline->program.force_vrs);
+    }
+ #undef DRAW_STATE
+ #undef DRAW_STATE_COND
+@@ -4349,7 +4388,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                &cmd->vk.dynamic_graphics_state.fsr,
+                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
+                cmd->state.program.writes_shading_rate,
+-               cmd->state.program.reads_shading_rate);
++               cmd->state.program.reads_shading_rate,
++               cmd->state.program.force_vrs);
+    }
+    /* For SW multiview (no HW multiview), don't enable HW multiview
+     * registers -- the driver handles multiview via draw duplication.
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+index 791a4fc..da3b2ee 100644
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -156,6 +156,7 @@ struct tu_program_state
+ 
+       bool writes_shading_rate;
+       bool reads_shading_rate;
++      bool force_vrs;
+       bool uses_ray_intersection;
+ };
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index f7976a9..c00089f 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -27,6 +27,8 @@
+ #include "tu_sampler.h"
+ #include "tu_subsampled_image.h"
+ 
++#include "common/freedreno_vrs.h"
++
+ static void
+ init_ir3_nir_options(struct ir3_shader_nir_options *options,
+                      const struct tu_shader_key *key)
+@@ -2104,6 +2106,59 @@ lower_view_to_zero(nir_builder *b, nir_instr *instr, void *cb)
+    return nir_imm_int(b, 0);
+ }
+ 
++static bool
++tu_nir_force_vrs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_deref)
++      return false;
++
++   nir_variable *var = nir_intrinsic_get_var(intr, 0);
++   if (!var || var->data.mode != nir_var_shader_out ||
++       var->data.location != VARYING_SLOT_POS ||
++       !(nir_intrinsic_write_mask(intr) & 0x8))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *w = nir_channel(b, intr->src[1].ssa, 3);
++   nir_def *rate = nir_bcsel(b, nir_fneu_imm(b, w, 1.0),
++                             nir_imm_int(b, VK_SHADING_RATE(1, 1)),
++                             nir_imm_int(b, VK_SHADING_RATE(0, 0)));
++   nir_store_var(b, (nir_variable *) data, rate, 0x1);
++   return true;
++}
++
++/* Output a 2x2 rate for vertices with w != 1, which is typical for anything
++ * but UI and full-screen passes. It has no effect until TU_FORCE_VRS enables
++ * it in tu6_emit_fragment_shading_rate(), so that precompiled shaders match
++ * whether or not the variable was set when they were compiled.
++ */
++static bool
++tu_nir_force_vrs(nir_shader *shader)
++{
++   unsigned slots = 0;
++   nir_foreach_shader_out_variable (var, shader) {
++      if (var->data.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
++         return false;
++      slots += glsl_count_vec4_slots(var->type, false, true);
++   }
++
++   const unsigned max_slots =
++      ARRAY_SIZE(((struct ir3_shader_variant *) 0)->outputs);
++   if (slots + 1 > max_slots - 1)
++      return false;
++
++   nir_variable *var = nir_variable_create(shader, nir_var_shader_out,
++                                           glsl_int_type(), "force_vrs");
++   var->data.location = VARYING_SLOT_PRIMITIVE_SHADING_RATE;
++   var->data.interpolation = INTERP_MODE_FLAT;
++   if (nir_shader_intrinsics_pass(shader, tu_nir_force_vrs_instr,
++                                  nir_metadata_control_flow, var))
++      return true;
++
++   exec_node_remove(&var->node);
++   return false;
++}
++
+ static bool
+ tu_nir_lower_view_to_zero(nir_shader *shader)
+ {
+@@ -3436,6 +3491,7 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
+    io.u32(shader->view_mask);
+    io.u8(shader->active_desc_sets);
+    io.boolean(shader->per_layer_viewport);
++   io.boolean(shader->force_vrs_output);
+ 
+    io.variant(shader->variant);
+ 
+@@ -3572,6 +3628,10 @@ tu_lower_nir(struct tu_device *dev,
+    bool is_last_stage =
+     (nir->info.stage == MESA_SHADER_VERTEX && !ir3_key->has_gs && !ir3_key->tessellation);
+ 
++   if (is_last_stage &&
++       dev->physical_device->info->props.has_primitive_shading_rate)
++      NIR_PASS(info->force_vrs_output, nir, tu_nir_force_vrs);
++
+    if (nir->info.stage == MESA_SHADER_VERTEX && key->multiview_mask) {
+       if (has_hw_multiview) {
+          tu_nir_lower_multiview(nir, key->multiview_mask, dev, is_last_stage);
+@@ -3691,6 +3751,7 @@ tu_shader_create(struct tu_device *dev,
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+    shader->per_layer_viewport = info->per_layer_viewport;
++   shader->force_vrs_output = info->force_vrs_output;
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+        key->fdm_per_layer) {
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index e729d44..701a8eb 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -90,6 +90,7 @@ struct tu_shader
+     * rewritten to equal the layer.
+     */
+    bool per_layer_viewport;
++   bool force_vrs_output;
+ 
+    union {
+       struct {
+@@ -154,6 +155,7 @@ struct tu_shader_key {
+  */
+ struct tu_shader_info {
+    bool per_layer_viewport;
++   bool force_vrs_output;
+ };
+ 
+ extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
+-- 
+2.52.0
+
