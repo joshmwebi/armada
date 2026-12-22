@@ -22,7 +22,7 @@ import time
 
 BACKLIGHT_DIR = Path("/sys/class/backlight/backlight")
 STATE_DIR = Path.home() / ".local/state/odin-ext-brightness"
-MIN_GAIN = 0.08
+MIN_GAIN = 0.003
 POLL_S = 0.25
 
 
