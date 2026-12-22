@@ -105,3 +105,6 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0034-freedreno-align-ubwc-images-to-32-kib-on-a650.patch`
   source: armada
   affects: A650
+- `patches/0040-tu-add-tu-force-vrs.patch`
+  source: armada
+  affects: a7xx gen2 and newer (Turnip; tested on A740 only); off unless `TU_FORCE_VRS` is set

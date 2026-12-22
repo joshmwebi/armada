@@ -244,6 +244,11 @@ def apply_hdr(settings):
         os.environ["GAMESCOPE_WSI_DISABLE_HDR"] = "1"
 
 
+def apply_vrs():
+    # Set here, not in game-tweaks.json: a user's global env replaces the shipped one.
+    os.environ.setdefault("TU_FORCE_VRS", "2x2")
+
+
 def apply_perf(settings, game_id):
     # env applies last and verbatim so it can override anything the wrapper
     # set, including FEX_APP_CONFIG and the derived WINE_CPU_TOPOLOGY
@@ -486,6 +491,7 @@ def main():
 
     # before apply_perf so the user's env settings win
     apply_hdr(settings)
+    apply_vrs()
 
     if not os.environ.get("PATH"):
         os.environ["PATH"] = os.pathsep.join(SYSTEM_EXEC_PATHS)

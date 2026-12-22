@@ -335,6 +335,17 @@ with contextlib.suppress(ValueError):
     install_db(str(fex_tool))
 check("unreadable Steam DB removes the game's copy", not game_db.exists())
 
+# --- armada-game-launch: forced shading rate ---------------------------------
+saved_vrs = os.environ.pop("TU_FORCE_VRS", None)
+launch.apply_vrs()
+check("games shade at 2x2 by default", os.environ.get("TU_FORCE_VRS") == "2x2")
+os.environ["TU_FORCE_VRS"] = "1x1"
+launch.apply_vrs()
+check("a launch option overrides the shading rate", os.environ.get("TU_FORCE_VRS") == "1x1")
+os.environ.pop("TU_FORCE_VRS")
+if saved_vrs is not None:
+    os.environ["TU_FORCE_VRS"] = saved_vrs
+
 # --- armada-game-launch: Turnip driver selection -----------------------------
 turnip_root = pathlib.Path(WORK) / "turnip"
 good = turnip_root / "devel"
