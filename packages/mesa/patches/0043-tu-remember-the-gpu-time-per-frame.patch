@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Thu, 24 Dec 2026 07:50:00 -0600
+Subject: [PATCH] tu: remember the GPU time a game's frames need
+
+With TU_FRAME_COST_FILE set, TU_FORCE_VRS=auto also adds up how many
+half seconds needed how much GPU time per frame, corrected to full
+shading rate and clock. The launcher reads it before the next run to let
+light games render at a larger size.
+---
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -54,6 +54,51 @@
+    return wsi_CreateSwapchainKHR(_device, &info, pAllocator, pSwapchain);
+ }
+ 
++/* TU_FRAME_COST_FILE=PATH: how many half seconds needed how much GPU time per
++ * frame at full shading rate and clock, in steps of 0.25 ms, added up over all
++ * runs. The launcher uses it to choose the render size next time.
++ */
++#define TU_COST_BINS 160
++#define TU_COST_MAX 14400 /* two hours, then older runs fade */
++
++static void
++tu_frame_cost_add(float ms)
++{
++   static const char *path = getenv("TU_FRAME_COST_FILE");
++   static uint32_t pending[TU_COST_BINS], count;
++   if (!path || !*path)
++      return;
++   pending[MIN2((unsigned) (ms * 4.0f), TU_COST_BINS - 1)]++;
++   if (++count < 20)
++      return;
++   count = 0;
++
++   /* Helper programs of the same game may write here too, so add to the file. */
++   uint32_t bins[TU_COST_BINS] = {}, total = 0;
++   FILE *f = fopen(path, "r");
++   if (f) {
++      for (unsigned i = 0; i < TU_COST_BINS && fscanf(f, "%u", &bins[i]) == 1; i++)
++         total += bins[i];
++      fclose(f);
++   }
++   for (unsigned i = 0; i < TU_COST_BINS; i++) {
++      if (total > TU_COST_MAX)
++         bins[i] /= 2;
++      bins[i] += pending[i];
++      pending[i] = 0;
++   }
++   char tmp[4096];
++   if (snprintf(tmp, sizeof(tmp), "%s.%d", path, (int) getpid()) >= (int) sizeof(tmp))
++      return;
++   f = fopen(tmp, "w");
++   if (!f)
++      return;
++   for (unsigned i = 0; i < TU_COST_BINS; i++)
++      fprintf(f, "%u ", bins[i]);
++   if (fclose(f) || rename(tmp, path))
++      unlink(tmp);
++}
++
+ /* Called for every presented frame. Twice a second, work out the GPU time per
+  * frame from the kernel's per-client counters and step the shading rate: full
+  * rate whenever the target frame time allows it, half horizontally, then half
+@@ -116,6 +161,10 @@
+    if (stepped_up)
+       gain[level] = CLAMP(before_ms / ms, 1.03f, 1.5f);
+    stepped_up = false;
++   float full = ms;
++   for (unsigned i = 1; i <= level; i++)
++      full *= gain[i];
++   tu_frame_cost_add(full);
+ 
+    unsigned next = level;
+    over = ms > target_ms * 0.93f ? over + 1 : 0;

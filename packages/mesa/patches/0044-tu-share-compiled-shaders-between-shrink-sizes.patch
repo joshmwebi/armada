@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Thu, 24 Dec 2026 08:20:00 -0600
+Subject: [PATCH] tu: share compiled shaders between TU_IMAGE_SHRINK sizes
+
+The size was part of the cache UUID, so every size had its own cache and
+none of them used the shaders Steam prepares before launch. Only shaders
+that read gl_FragCoord, fetch texels, query sizes or use storage images
+are compiled differently. Tag the hash of those, and only those.
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,7 +8,6 @@
+  */
+ 
+ #include "tu_device.h"
+-#include "tu_shrink.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+@@ -127,8 +126,6 @@
+    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
+    _mesa_blake3_update(&ctx, &device->compiler_options,
+                        sizeof(device->compiler_options));
+-   if (tu_shrink_enabled())
+-      _mesa_blake3_update(&ctx, tu_shrink_get(), sizeof(struct tu_shrink_config));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -20,6 +20,7 @@
+ #include "vk_nir.h"
+ #include "vk_pipeline.h"
+ #include "vk_render_pass.h"
++#include "vk_shader_module.h"
+ #include "vk_util.h"
+ 
+ #include "common/freedreno_guardband.h"
+@@ -1544,6 +1545,56 @@
+    util_dynarray_append(&pipeline->executables, exe);
+ }
+ 
++/* Whether a stage works in pixels of an image or the screen, which
++ * TU_IMAGE_SHRINK rewrites in tu_nir_shrink_instr() and lower_fdm_instr().
++ */
++static bool
++tu_shrink_changes_stage(const VkPipelineShaderStageCreateInfo *stage)
++{
++   const uint32_t *words;
++   size_t count;
++   VK_FROM_HANDLE(vk_shader_module, module, stage->module);
++   if (module) {
++      if (module->nir)
++         return true;
++      words = (const uint32_t *) module->data;
++      count = module->size / 4;
++   } else {
++      const VkShaderModuleCreateInfo *info =
++         vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
++      if (!info)
++         return false;
++      words = info->pCode;
++      count = info->codeSize / 4;
++   }
++
++   for (size_t i = 5; i < count;) {
++      const uint32_t len = words[i] >> 16;
++      if (!len)
++         return true;
++      switch (words[i] & 0xffff) {
++      case SpvOpImageTexelPointer:
++      case SpvOpImageFetch:
++      case SpvOpImageRead:
++      case SpvOpImageWrite:
++      case SpvOpImageQuerySizeLod:
++      case SpvOpImageQuerySize:
++      case SpvOpImageSparseFetch:
++      case SpvOpImageSparseRead:
++         return true;
++      case SpvOpDecorate:
++         if (len > 3 && i + 3 < count && words[i + 2] == SpvDecorationBuiltIn &&
++             words[i + 3] == SpvBuiltInFragCoord)
++            return true;
++         break;
++      default:
++         break;
++      }
++      i += len;
++   }
++   return false;
++}
++
+ static void
+ tu_hash_stage(blake3_hasher *ctx,
+               VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -1552,6 +1603,16 @@
+               const struct tu_shader_key *key)
+ {
+ 
++   /* Only some shaders are compiled differently with TU_IMAGE_SHRINK. Mark them
++    * even when it is off: a lookup by module identifier has no SPIR-V to check,
++    * and must miss instead of finding the version for another size.
++    */
++   if (nir ? tu_shrink_enabled() : tu_shrink_changes_stage(stage)) {
++      static const char tag[] = "shrink";
++      _mesa_blake3_update(ctx, tag, sizeof(tag));
++      _mesa_blake3_update(ctx, tu_shrink_get(), sizeof(struct tu_shrink_config));
++   }
++
+    if (nir) {
+       struct blob blob;
+       blob_init(&blob);

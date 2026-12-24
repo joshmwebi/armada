@@ -312,7 +312,7 @@ check("unreadable Steam DB removes the game's copy", not game_db.exists())
 # --- armada-game-launch: streamlined mode ------------------------------------
 stream_keys = (
     "TU_FORCE_VRS", "PROTON_LIMIT_RESOLUTIONS", "TU_IMAGE_SHRINK",
-    "TU_IMAGE_SHRINK_MARK", "DXVK_CONFIG", "DISPLAY",
+    "TU_IMAGE_SHRINK_MARK", "TU_FRAME_COST_FILE", "DXVK_CONFIG", "DISPLAY",
 )
 saved_stream = {key: os.environ.pop(key, None) for key in stream_keys}
 real_display_size = launch.display_size
@@ -359,6 +359,41 @@ check("once Turnip marks .used, image shrink resumes automatically",
       streamlined(":1", {":0": native, ":1": capped}, game_id="100")
       == ("auto", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
       and restored == [(":1", native)])
+
+
+def played(height, ms, minutes, extra=()):
+    bins = [0] * 160
+    bins[int(ms * 4)] = minutes * 120
+    for more, count in extra:
+        bins[int(more * 4)] = count
+    (stream_state / f"100.cost-{height}").write_text(" ".join(map(str, bins)))
+
+
+def drawn():
+    streamlined(":1", {":0": native, ":1": capped}, game_id="100")
+    return os.environ.get("TU_IMAGE_SHRINK"), pathlib.Path(os.environ["TU_FRAME_COST_FILE"]).name
+
+
+at720 = ("1280x720:1920x1080", "100.cost-720")
+at900 = ("1600x900:1920x1080", "100.cost-900")
+check("a new game draws at Steam's size and records its cost", drawn() == at720)
+played(720, 5, 5)
+check("five minutes are not enough to draw larger", drawn() == at720)
+played(720, 5, 20)
+check("a light game steps up to 900p", drawn() == at900)
+played(900, 7, 20)
+check("then to native, without shrinking", drawn() == (None, "100.cost-1080"))
+played(1080, 15, 3)
+check("and back when native was too heavy", drawn() == at900)
+played(900, 7, 20, [(18, 200)])
+check("a heavy part of the game counts", drawn() == at720)
+(stream_state / "100.cost-900").unlink()
+played(720, 9, 60)
+check("a medium game stays at Steam's size", drawn() == at720)
+(stream_state / "100.cost-720").write_text("broken")
+check("a broken cost file is ignored", drawn() == at720)
+for path in stream_state.glob("*.cost-*"):
+    path.unlink()
 check("an older driver without TU_IMAGE_SHRINK skips display restore",
       streamlined(":1", {":0": native, ":1": capped}, can_shrink=False)
       == ("auto", "1", None, None)

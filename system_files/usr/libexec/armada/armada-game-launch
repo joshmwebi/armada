@@ -294,6 +294,47 @@ def shrink_markers(game_id):
     return root / f"{safe}.tried", root / f"{safe}.used"
 
 
+def frame_cost(path, seconds):
+    # GPU milliseconds that cover 98% of the play time, written by the driver as
+    # half seconds per 0.25 ms step. None until there is enough play time.
+    try:
+        bins = [int(n) for n in path.read_text().split()]
+    except (OSError, ValueError, AttributeError):
+        return None
+    if sum(bins) < seconds * 2:
+        return None
+    left = sum(bins) * 0.02
+    for step in range(len(bins) - 1, -1, -1):
+        left -= bins[step]
+        if left < 0:
+            return (step + 1) * 0.25
+    return None
+
+
+def cost_file(used, size):
+    return used.with_suffix(f".cost-{size[1]}") if used is not None else None
+
+
+def auto_size(base, native, used):
+    # Light games may draw above the size picked in Steam, up to native, when
+    # earlier runs show they still fit in a 60 FPS frame (16.7 ms). One step per
+    # launch, and back down as soon as a run shows it was too much.
+    best = base
+    middle = (native[0] * 5 // 6, native[1] * 5 // 6)
+    for size in (middle, native):
+        if size[0] <= best[0] or size[0] * native[1] != size[1] * native[0]:
+            continue
+        cost = frame_cost(cost_file(used, size), 120)
+        if cost is None:
+            # Not tried yet. Expect the cost to grow with the pixels; it's less.
+            before = frame_cost(cost_file(used, best), 600)
+            cost = before and before * (size[0] * size[1]) / (best[0] * best[1])
+        if not cost or cost > 13.5:
+            break
+        best = size
+    return best
+
+
 def apply_streamlined(settings, game_id=None):
     # Steam's resolution setting is the only switch: below native turns all of
     # this on, Native leaves the game alone. Set here, not in game-tweaks.json:
@@ -324,7 +365,11 @@ def apply_streamlined(settings, game_id=None):
             and game[0] * native[1] == game[1] * native[0]
             and driver_can_shrink(settings)
             and restore_game_display(os.environ["DISPLAY"], native)):
-        os.environ["TU_IMAGE_SHRINK"] = "{}x{}:{}x{}".format(*game, *native)
+        size = auto_size(game, native, used)
+        if used is not None:
+            os.environ.setdefault("TU_FRAME_COST_FILE", str(cost_file(used, size)))
+        if size != native:
+            os.environ["TU_IMAGE_SHRINK"] = "{}x{}:{}x{}".format(*size, *native)
         if tried is not None:
             try:
                 tried.touch()
