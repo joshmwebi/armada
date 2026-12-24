@@ -53,6 +53,7 @@ sha256sum -c <<'EOF'
 EOF
 
 chmod 0755 /usr/libexec/armada/*
+chmod 0755 /usr/libexec/odin/default-resolution
 chmod 0755 /usr/libexec/os-session-select
 
 sed -i '/const allPanels/,$d' /usr/share/plasma/layout-templates/org.kde.plasma.desktop.defaultPanel/contents/layout.js

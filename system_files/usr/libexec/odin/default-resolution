@@ -1,0 +1,102 @@
+#!/usr/bin/python3
+# Gives each Steam user a 720p Maximum Game Resolution once, before Steam starts.
+# armada-game-launch turns on the rest of streamlined mode from that setting.
+# A resolution the user already picked is kept, and the marker means that a later
+# change back to Default or Native sticks.
+import os
+import pathlib
+import re
+import stat
+import sys
+
+RESOLUTION = "1280x720"
+MODEL = "ayn,odin2"
+COMPATIBLE = pathlib.Path("/proc/device-tree/compatible")
+KEY = "GameResolutionGlobal"
+KEY_LINE = re.compile(r'^(\s*"' + KEY + r'"\s*)"([^"]*)"(\s*)$')
+
+
+def with_default(text):
+    """The config with the default filled in, or None if it isn't readable."""
+    lines = text.split("\n")
+    stack, name, section_end, root_end = [], None, None, None
+    for index, line in enumerate(lines):
+        word = line.strip()
+        if word == "{":
+            if name is None:
+                return None
+            stack.append(name)
+            name = None
+        elif word == "}":
+            if not stack:
+                return None
+            if stack == ["UserLocalConfigStore", "Gamescope"]:
+                section_end = index
+            elif stack == ["UserLocalConfigStore"]:
+                root_end = index
+            stack.pop()
+        elif re.fullmatch(r'"[^"]*"', word):
+            name = word.strip('"')
+        elif stack == ["UserLocalConfigStore", "Gamescope"]:
+            match = KEY_LINE.match(line)
+            if match:
+                if match[2] in ("", "Default"):
+                    lines[index] = f'{match[1]}"{RESOLUTION}"{match[3]}'
+                return "\n".join(lines)
+    if stack or root_end is None or not text.lstrip().startswith('"UserLocalConfigStore"'):
+        return None
+    entry = f'\t\t"{KEY}"\t\t"{RESOLUTION}"'
+    if section_end is not None:
+        lines.insert(section_end, entry)
+    else:
+        lines[root_end:root_end] = ['\t"Gamescope"', "\t{", entry, "\t}"]
+    return "\n".join(lines)
+
+
+def steam_running(home):
+    try:
+        pid = int((home / ".steam/steam.pid").read_text())
+        return "steam" in pathlib.Path(f"/proc/{pid}/comm").read_text()
+    except (OSError, ValueError):
+        return False
+
+
+def seed(config, marker):
+    text = config.read_text(encoding="utf-8", errors="surrogateescape")
+    new = with_default(text)
+    if new is None:
+        print(f"default-resolution: unexpected layout, left alone: {config}", file=sys.stderr)
+        return
+    if new != text:
+        tmp = config.with_name(".localconfig.vdf.odin-tmp")
+        tmp.write_text(new, encoding="utf-8", errors="surrogateescape")
+        os.chmod(tmp, stat.S_IMODE(config.stat().st_mode))
+        os.replace(tmp, config)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+
+
+def main():
+    home = pathlib.Path.home()
+    try:
+        if MODEL not in COMPATIBLE.read_bytes().decode().split("\0"):
+            return
+    except OSError:
+        return
+    # A running Steam would write its own copy over ours.
+    if steam_running(home):
+        return
+    root = pathlib.Path(os.environ.get("STEAM_ROOT") or home / ".local/share/Steam")
+    state = home / ".local/state/odin/default-resolution"
+    for config in sorted(root.glob("userdata/[1-9]*/config/localconfig.vdf")):
+        marker = state / config.parts[-3]
+        if marker.exists():
+            continue
+        try:
+            seed(config, marker)
+        except OSError as exc:
+            print(f"default-resolution: {exc}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

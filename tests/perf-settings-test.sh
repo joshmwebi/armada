@@ -335,16 +335,40 @@ with contextlib.suppress(ValueError):
     install_db(str(fex_tool))
 check("unreadable Steam DB removes the game's copy", not game_db.exists())
 
-# --- armada-game-launch: forced shading rate ---------------------------------
-saved_vrs = os.environ.pop("TU_FORCE_VRS", None)
-launch.apply_vrs()
-check("games shade at 2x2 by default", os.environ.get("TU_FORCE_VRS") == "2x2")
-os.environ["TU_FORCE_VRS"] = "1x1"
-launch.apply_vrs()
-check("a launch option overrides the shading rate", os.environ.get("TU_FORCE_VRS") == "1x1")
-os.environ.pop("TU_FORCE_VRS")
-if saved_vrs is not None:
-    os.environ["TU_FORCE_VRS"] = saved_vrs
+# --- armada-game-launch: streamlined mode ------------------------------------
+stream_keys = ("TU_FORCE_VRS", "PROTON_LIMIT_RESOLUTIONS", "DISPLAY")
+saved_stream = {key: os.environ.pop(key, None) for key in stream_keys}
+real_display_size = launch.display_size
+
+
+def streamlined(display, sizes, **env):
+    for key in stream_keys:
+        os.environ.pop(key, None)
+    os.environ.update(env, DISPLAY=display)
+    launch.display_size = sizes.get
+    launch.apply_streamlined()
+    return os.environ.get("TU_FORCE_VRS"), os.environ.get("PROTON_LIMIT_RESOLUTIONS")
+
+
+native, capped = (1920, 1080), (1280, 720)
+check("a capped game gets the whole mode",
+      streamlined(":1", {":0": native, ":1": capped}) == ("2x2", "1"))
+check("Native turns the whole mode off",
+      streamlined(":1", {":0": native, ":1": native}) == (None, None))
+check("a rotated panel at native size stays off",
+      streamlined(":1", {":0": native, ":1": (1080, 1920)}) == (None, None))
+check("an unreadable display stays off",
+      streamlined(":1", {":0": native}) == (None, None))
+check("a game on Steam's own display stays off",
+      streamlined(":0", {":0": native}) == (None, None))
+check("launch options override each part",
+      streamlined(":1", {":0": native, ":1": capped}, TU_FORCE_VRS="1x1",
+                  PROTON_LIMIT_RESOLUTIONS="0") == ("1x1", "0"))
+launch.display_size = real_display_size
+for key, value in saved_stream.items():
+    os.environ.pop(key, None)
+    if value is not None:
+        os.environ[key] = value
 
 # --- armada-game-launch: Turnip driver selection -----------------------------
 turnip_root = pathlib.Path(WORK) / "turnip"

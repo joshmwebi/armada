@@ -128,10 +128,10 @@
     {
       "name": "TU_FORCE_VRS",
       "description": {
-        "en": "Shades 3D surfaces in pixel blocks for more speed. Interface and text stay sharp. On (2x2) by default; turn it off if textures look too soft.",
-        "pt-BR": "Sombreia superfícies 3D em blocos de pixels para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) por padrão; desligue se as texturas ficarem suaves demais.",
-        "pt-PT": "Sombreia superfícies 3D em blocos de píxeis para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) por predefinição; desligue se as texturas ficarem demasiado suaves.",
-        "zh-CN": "以像素块为单位对 3D 表面着色以提升性能，界面和文字保持清晰。默认开启（2x2）；如果纹理过于模糊，请关闭。"
+        "en": "Shades 3D surfaces in pixel blocks for more speed. Interface and text stay sharp. On (2x2) when games run below native resolution; turn it off if textures look too soft.",
+        "pt-BR": "Sombreia superfícies 3D em blocos de pixels para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) quando o jogo roda abaixo da resolução nativa; desligue se as texturas ficarem suaves demais.",
+        "pt-PT": "Sombreia superfícies 3D em blocos de píxeis para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) quando o jogo corre abaixo da resolução nativa; desligue se as texturas ficarem demasiado suaves.",
+        "zh-CN": "以像素块为单位对 3D 表面着色以提升性能，界面和文字保持清晰。游戏分辨率低于原生时开启（2x2）；如果纹理过于模糊，请关闭。"
       },
       "options": [
         {
