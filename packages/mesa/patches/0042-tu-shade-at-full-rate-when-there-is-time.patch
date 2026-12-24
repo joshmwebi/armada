@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Thu, 24 Dec 2026 07:20:00 -0600
+Subject: [PATCH] tu: shade at full rate when there is time for it
+
+Coarse shading costs more picture quality than rendering at 720p instead
+of 1080p does, and light games don't need it. TU_FORCE_VRS=auto steps
+between full rate, 2x1 and 2x2 from the GPU cycles each frame takes,
+which the kernel reports per client in fdinfo. The rate is then emitted
+at draw time instead of being baked into the pipeline.
+
+With TU_IMAGE_SHRINK, also bias mipmapped samplers by log2 of the scale,
+so textures keep the detail level the application expects at the size it
+was told.
+---
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 4c79e5c..e295760 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3854,6 +3854,19 @@ static const enum mesa_vk_dynamic_graphics_state tu_fragment_shading_rate_state[
+    MESA_VK_DYNAMIC_FSR,
+ };
+ 
++std::atomic<unsigned> tu_vrs_auto_level { 0 };
++
++/* TU_FORCE_VRS=auto lets tu_vrs_auto_frame() pick the rate while the app runs. */
++bool
++tu_vrs_auto(void)
++{
++   static const bool on = [] {
++      const char *env = getenv("TU_FORCE_VRS");
++      return env && !strcmp(env, "auto");
++   }();
++   return on;
++}
++
+ /* TU_FORCE_VRS=2x2|2x1|1x2 shades 3D geometry at that rate in apps that do
+  * not use VRS. Any other value leaves it off.
+  */
+@@ -3894,7 +3907,11 @@ tu6_emit_fragment_shading_rate(struct tu_cs *cs,
+                                bool fs_reads_fsr,
+                                bool force_vrs)
+ {
+-   const VkExtent2D force_rate = tu_force_vrs_rate();
++   VkExtent2D force_rate = tu_force_vrs_rate();
++   if (tu_vrs_auto()) {
++      const unsigned level = tu_vrs_auto_level.load(std::memory_order_relaxed);
++      force_rate = VkExtent2D { level >= 1 ? 2u : 1u, level >= 2 ? 2u : 1u };
++   }
+    vk_fragment_shading_rate_state forced_fsr;
+    if (force_vrs && force_rate.width * force_rate.height > 1 &&
+        !enable_att_fsr &&
+@@ -4176,7 +4193,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+          VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+       DRAW_STATE_COND(fragment_shading_rate,
+                       TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE,
+-                      attachments_valid && pipeline_contains_all_shader_state(pipeline),
++                      attachments_valid && pipeline_contains_all_shader_state(pipeline) &&
++                         !(tu_vrs_auto() && pipeline->program.force_vrs),
+                       builder->graphics_state.fsr,
+                       has_fsr_att,
+                       pipeline->program.writes_shading_rate,
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+index da3b2ee..8c3967a 100644
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -10,6 +10,8 @@
+ #ifndef TU_PIPELINE_H
+ #define TU_PIPELINE_H
+ 
++#include <atomic>
++
+ #include "tu_common.h"
+ 
+ #include "tu_cs.h"
+@@ -330,4 +332,8 @@ tu_fill_render_pass_state(struct vk_render_pass_state *rp,
+                           const struct tu_render_pass *pass,
+                           const struct tu_subpass *subpass);
+ 
++/* TU_FORCE_VRS=auto: 0 full rate, 1 half horizontally, 2 half both ways */
++extern std::atomic<unsigned> tu_vrs_auto_level;
++bool tu_vrs_auto(void);
++
+ #endif /* TU_PIPELINE_H */
+diff --git a/src/freedreno/vulkan/tu_sampler.cc b/src/freedreno/vulkan/tu_sampler.cc
+index 2743773..7d90923 100644
+--- a/src/freedreno/vulkan/tu_sampler.cc
++++ b/src/freedreno/vulkan/tu_sampler.cc
+@@ -10,6 +10,7 @@
+ #include "tu_sampler.h"
+ 
+ #include "tu_device.h"
++#include "tu_shrink.h"
+ #include "tu_util.h"
+ 
+ template <chip CHIP>
+@@ -107,6 +108,13 @@ tu_CreateSampler(VkDevice _device,
+    unsigned aniso = pCreateInfo->anisotropyEnable ?
+       util_last_bit(MIN2(static_cast<uint32_t>(pCreateInfo->maxAnisotropy) >> 1, 8)) : 0;
+    bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
++   float lod_bias = pCreateInfo->mipLodBias;
++   /* Fewer pixels make the hardware pick blurrier mip levels than the
++    * application expects at the size it was told, so pull them back.
++    */
++   if (tu_shrink_enabled() && miplinear && !pCreateInfo->compareEnable &&
++       !pCreateInfo->unnormalizedCoordinates && pCreateInfo->maxLod > 0.0f)
++      lod_bias = CLAMP(lod_bias + log2f(tu_shrink_scale()), -16.0f, 15.99f);
+    float min_lod = CLAMP(pCreateInfo->minLod, 0.0f, 4095.0f / 256.0f);
+    float max_lod = CLAMP(pCreateInfo->maxLod, 0.0f, 4095.0f / 256.0f);
+ 
+@@ -121,7 +129,7 @@ tu_CreateSampler(VkDevice _device,
+          A8XX_TEX_SAMP_0_WRAP_S(tu6_tex_wrap(pCreateInfo->addressModeU)) |
+          A8XX_TEX_SAMP_0_WRAP_T(tu6_tex_wrap(pCreateInfo->addressModeV)) |
+          A8XX_TEX_SAMP_0_WRAP_R(tu6_tex_wrap(pCreateInfo->addressModeW)) |
+-         A8XX_TEX_SAMP_0_LOD_BIAS(pCreateInfo->mipLodBias) |
++         A8XX_TEX_SAMP_0_LOD_BIAS(lod_bias) |
+          A8XX_TEX_SAMP_0_ANISO(static_cast<enum a6xx_tex_aniso>(aniso));
+ 
+       sampler->descriptor[1] =
+@@ -155,7 +163,7 @@ tu_CreateSampler(VkDevice _device,
+          A6XX_TEX_SAMP_0_WRAP_S(tu6_tex_wrap(pCreateInfo->addressModeU)) |
+          A6XX_TEX_SAMP_0_WRAP_T(tu6_tex_wrap(pCreateInfo->addressModeV)) |
+          A6XX_TEX_SAMP_0_WRAP_R(tu6_tex_wrap(pCreateInfo->addressModeW)) |
+-         A6XX_TEX_SAMP_0_LOD_BIAS(pCreateInfo->mipLodBias);
++         A6XX_TEX_SAMP_0_LOD_BIAS(lod_bias);
+       sampler->descriptor[1] =
+          COND(pCreateInfo->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
+             A6XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF) |
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 38dac57..1fa8e45 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -16,6 +16,12 @@
+ #include "tu_device.h"
+ #include "tu_entrypoints.h"
+ #include "tu_shrink.h"
++#include "tu_pipeline.h"
++#include "tu_queue.h"
++#include "util/os_time.h"
++#include <mutex>
++#include <fcntl.h>
++#include <unistd.h>
+ #include "wsi_common_entrypoints.h"
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -48,6 +54,107 @@ tu_CreateSwapchainKHR(VkDevice _device,
+    return wsi_CreateSwapchainKHR(_device, &info, pAllocator, pSwapchain);
+ }
+ 
++/* Called for every presented frame. Twice a second, work out the GPU time per
++ * frame from the kernel's per-client counters and step the shading rate: full
++ * rate whenever the target frame time allows it, half horizontally, then half
++ * both ways. Cycles are used because the time also depends on the clock.
++ */
++static void
++tu_vrs_auto_frame(struct tu_device *device)
++{
++   static std::mutex lock;
++   std::lock_guard<std::mutex> guard(lock);
++   static uint64_t t0, ns0, cycles0, t_down;
++   static unsigned frames, over, under, wait = 6;
++   /* time saved by each step, corrected whenever the step is taken */
++   static float gain[3] = { 1.0f, 1.12f, 1.12f }, before_ms;
++   static bool stepped_up;
++   static const float target_ms = [] {
++      const char *env = getenv("TU_VRS_TARGET_FPS");
++      const float fps = env ? atof(env) : 0;
++      return 1000.0f / (fps >= 20 ? fps : 60.0f);
++   }();
++
++   frames++;
++   const uint64_t t = os_time_get_nano();
++   if (t - t0 < 500000000ull)
++      return;
++
++   char path[64], buf[2048];
++   snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", device->fd);
++   const int fd = open(path, O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return;
++   const ssize_t len = read(fd, buf, sizeof(buf) - 1);
++   close(fd);
++   if (len <= 0)
++      return;
++   buf[len] = 0;
++   auto field = [&](const char *name) -> uint64_t {
++      const char *p = strstr(buf, name);
++      return p ? strtoull(p + strlen(name), NULL, 10) : 0;
++   };
++   const uint64_t ns = field("drm-engine-gpu:"), cycles = field("drm-cycles-gpu:"),
++                  maxfreq = field("drm-maxfreq-gpu:");
++   const uint64_t wall = t - t0, dns = ns - ns0, dc = cycles - cycles0;
++   const unsigned n = frames;
++   const bool valid = t0 && wall < 1500000000ull && n >= 8 && maxfreq &&
++      /* the counters sometimes jump */
++      ns > ns0 && cycles > cycles0 && dns < wall * 1.2 && dc < maxfreq / 1e9 * wall * 1.2;
++   t0 = t; ns0 = ns; cycles0 = cycles; frames = 0;
++   if (!valid) {
++      over = under = 0;
++      return;
++   }
++
++   /* Flat out, the clock it really gets counts (heat can hold it down). */
++   double freq = maxfreq;
++   if (dns > wall * 0.9 && (double) dc / dns * 1e9 > maxfreq * 0.55)
++      freq = MIN2((double) dc / dns * 1e9, (double) maxfreq);
++   const float ms = dc / freq / n * 1000.0;
++   const unsigned level = tu_vrs_auto_level.load();
++   if (stepped_up)
++      gain[level] = CLAMP(before_ms / ms, 1.03f, 1.5f);
++   stepped_up = false;
++
++   unsigned next = level;
++   over = ms > target_ms * 0.93f ? over + 1 : 0;
++   under = level && ms * gain[level] < target_ms * 0.90f ? under + 1 : 0;
++   if (over >= 2 && level < 2) {
++      next = level + 1;
++      /* quality came back too early: be more patient next time */
++      wait = t_down && t - t_down < 10000000000ull ? MIN2(wait * 2, 60) : 6;
++      before_ms = ms;
++      stepped_up = true;
++   } else if (under >= wait) {
++      next = level - 1;
++      t_down = t;
++   }
++   if (next != level) {
++      over = under = 0;
++      tu_vrs_auto_level.store(next);
++   }
++   static const char *log = getenv("TU_VRS_LOG");
++   if (log) {
++      FILE *f = fopen(log, "a");
++      if (f) {
++         fprintf(f, "%.1f fps, %.2f ms per frame at %.0f MHz, busy %.0f%%, step %u%s%u, gains %.2f %.2f\n",
++                 n * 1e9 / wall, ms, freq / 1e6, dns * 100.0 / wall, level,
++                 next != level ? " -> " : " = ", next, gain[1], gain[2]);
++         fclose(f);
++      }
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
++{
++   VK_FROM_HANDLE(tu_queue, queue, _queue);
++   if (tu_vrs_auto())
++      tu_vrs_auto_frame(queue->device);
++   return wsi_QueuePresentKHR(_queue, pPresentInfo);
++}
++
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ tu_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+ {

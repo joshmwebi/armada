@@ -347,21 +347,21 @@ def streamlined(display, sizes, game_id=None, can_shrink=True, **env):
 native, capped = (1920, 1080), (1280, 720)
 check("a capped game gets the whole mode including image shrink",
       streamlined(":1", {":0": native, ":1": capped}, game_id="100")
-      == ("2x2", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
+      == ("auto", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
       and restored == [(":1", native)])
 check("a game whose first try never ran Turnip keeps Steam's 720p display",
       streamlined(":1", {":0": native, ":1": capped}, game_id="100")
-      == ("2x2", "1", None, None)
+      == ("auto", "1", None, None)
       and restored == []
       and os.environ.get("TU_IMAGE_SHRINK_MARK") == str(stream_state / "100.used"))
 (stream_state / "100.used").touch()
 check("once Turnip marks .used, image shrink resumes automatically",
       streamlined(":1", {":0": native, ":1": capped}, game_id="100")
-      == ("2x2", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
+      == ("auto", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
       and restored == [(":1", native)])
 check("an older driver without TU_IMAGE_SHRINK skips display restore",
       streamlined(":1", {":0": native, ":1": capped}, can_shrink=False)
-      == ("2x2", "1", None, None)
+      == ("auto", "1", None, None)
       and restored == [])
 check("Native turns the whole mode off",
       streamlined(":1", {":0": native, ":1": native}) == (None, None, None, None))

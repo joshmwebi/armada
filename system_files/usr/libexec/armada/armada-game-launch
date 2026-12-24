@@ -302,7 +302,8 @@ def apply_streamlined(settings, game_id=None):
     if not sizes:
         return
     game, native = sizes
-    os.environ.setdefault("TU_FORCE_VRS", "2x2")
+    # The driver shades at full rate while the GPU keeps up with 60 FPS.
+    os.environ.setdefault("TU_FORCE_VRS", "auto")
     # A game with a larger size saved can't find it in the mode list and may
     # drop to 640x480, so offer only one size.
     os.environ.setdefault("PROTON_LIMIT_RESOLUTIONS", "1")
