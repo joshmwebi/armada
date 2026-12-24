@@ -111,3 +111,6 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0041-tu-add-tu-image-shrink.patch`
   source: armada
   affects: all GPUs (Turnip; tested on A740 only); off unless `TU_IMAGE_SHRINK` is set; creates screen-sized render images and the swapchain at a lower resolution (e.g. `1280x720:1920x1080`) while letting the application see native size and handing the lower-resolution frame to the display scaler
+- `patches/0042-tu-shade-at-full-rate-when-there-is-time.patch`
+  source: armada
+  affects: a7xx gen2 and newer (Turnip; tested on A740 only) with `TU_FORCE_VRS=auto`; picks full, 2x1 or 2x2 shading from the GPU time each frame needs (target 60 FPS, `TU_VRS_TARGET_FPS` changes it, `TU_VRS_LOG=FILE` shows its choices). All GPUs with `TU_IMAGE_SHRINK`: sharper mip levels to match the size the application sees

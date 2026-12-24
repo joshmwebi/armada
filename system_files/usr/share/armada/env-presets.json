@@ -128,12 +128,21 @@
     {
       "name": "TU_FORCE_VRS",
       "description": {
-        "en": "Shades 3D surfaces in pixel blocks for more speed. Interface and text stay sharp. On (2x2) when games run below native resolution; turn it off if textures look too soft.",
-        "pt-BR": "Sombreia superfícies 3D em blocos de pixels para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) quando o jogo roda abaixo da resolução nativa; desligue se as texturas ficarem suaves demais.",
-        "pt-PT": "Sombreia superfícies 3D em blocos de píxeis para ganhar desempenho. A interface e o texto continuam nítidos. Ligado (2x2) quando o jogo corre abaixo da resolução nativa; desligue se as texturas ficarem demasiado suaves.",
-        "zh-CN": "以像素块为单位对 3D 表面着色以提升性能，界面和文字保持清晰。游戏分辨率低于原生时开启（2x2）；如果纹理过于模糊，请关闭。"
+        "en": "Shades 3D surfaces in pixel blocks for more speed. Interface and text stay sharp. Automatic when games run below native resolution: used only when a game cannot reach 60 FPS without it.",
+        "pt-BR": "Sombreia superfícies 3D em blocos de pixels para ganhar desempenho. A interface e o texto continuam nítidos. Automático quando o jogo roda abaixo da resolução nativa: usado só quando o jogo não alcança 60 FPS sem ele.",
+        "pt-PT": "Sombreia superfícies 3D em blocos de píxeis para ganhar desempenho. A interface e o texto continuam nítidos. Automático quando o jogo corre abaixo da resolução nativa: usado só quando o jogo não atinge 60 FPS sem ele.",
+        "zh-CN": "以像素块为单位对 3D 表面着色以提升性能，界面和文字保持清晰。游戏分辨率低于原生时自动调节：仅在无法达到 60 FPS 时使用。"
       },
       "options": [
+        {
+          "data": "auto",
+          "label": {
+            "en": "auto - Only when needed for 60 FPS",
+            "pt-BR": "auto - Só quando necessário para 60 FPS",
+            "pt-PT": "auto - Só quando necessário para 60 FPS",
+            "zh-CN": "auto - 仅在需要达到 60 FPS 时"
+          }
+        },
         {
           "data": "1x1",
           "label": {
