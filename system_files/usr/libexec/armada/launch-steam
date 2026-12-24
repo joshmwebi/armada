@@ -72,6 +72,9 @@ case "${newest##*/}" in
 esac
 steam_args+=(-clientbeta "${channel}")
 
+# 720p game resolution on the Odin 2, filled in once per user
+[[ ! -x /usr/libexec/odin/default-resolution ]] || /usr/libexec/odin/default-resolution || true
+
 touch "${steam_root}/.cef-enable-remote-debugging"
 cd "${steam_arm_dir}"
 exec "${steam_arm}" \

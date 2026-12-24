@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import time
 
@@ -227,9 +228,37 @@ def apply_hdr(settings):
         os.environ["GAMESCOPE_WSI_DISABLE_HDR"] = "1"
 
 
-def apply_vrs():
-    # Set here, not in game-tweaks.json: a user's global env replaces the shipped one.
+def display_size(display):
+    try:
+        out = subprocess.run(
+            ["/usr/bin/xrandr", "--display", display, "--current"],
+            capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"\bcurrent (\d+) x (\d+)", out)
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def renders_below_native():
+    # Steam draws on :0 at the screen's size, and sizes the game's own X display
+    # to its Maximum Game Resolution setting before it runs this wrapper.
+    display = os.environ.get("DISPLAY", "")
+    if not display or display.split(".")[0] == ":0":
+        return False
+    game, native = display_size(display), display_size(":0")
+    return bool(game and native and game[0] * game[1] < native[0] * native[1])
+
+
+def apply_streamlined():
+    # Steam's resolution setting is the only switch: below native turns all of
+    # this on, Native leaves the game alone. Set here, not in game-tweaks.json:
+    # a user's global env replaces the shipped one.
+    if not renders_below_native():
+        return
     os.environ.setdefault("TU_FORCE_VRS", "2x2")
+    # A game with a larger size saved can't find it in the mode list and may
+    # drop to 640x480, so offer only the size Steam picked.
+    os.environ.setdefault("PROTON_LIMIT_RESOLUTIONS", "1")
 
 
 def apply_perf(settings, game_id):
@@ -555,7 +584,7 @@ def main():
 
     # before apply_perf so the user's env settings win
     apply_hdr(settings)
-    apply_vrs()
+    apply_streamlined()
 
     if not os.environ.get("PATH"):
         os.environ["PATH"] = os.pathsep.join(SYSTEM_EXEC_PATHS)
