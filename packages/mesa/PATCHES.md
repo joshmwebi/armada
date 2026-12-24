@@ -114,3 +114,6 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0040-tu-add-tu-force-vrs.patch`
   source: armada
   affects: a7xx gen2 and newer (Turnip; tested on A740 only); off unless `TU_FORCE_VRS` is set
+- `patches/0041-tu-add-tu-image-shrink.patch`
+  source: armada
+  affects: all GPUs (Turnip; tested on A740 only); off unless `TU_IMAGE_SHRINK` is set; creates screen-sized render images and the swapchain at a lower resolution (e.g. `1280x720:1920x1080`) while letting the application see native size and handing the lower-resolution frame to the display scaler

@@ -32,6 +32,7 @@ GUEST_TURNIP_MANIFESTS = (
     "/usr/share/vulkan/icd.d/freedreno_icd.x86_64.json",
     "/usr/share/vulkan/icd.d/freedreno_icd.i686.json",
 )
+SYSTEM_TURNIP = "/usr/lib64/libvulkan_freedreno.so"
 VK_DRIVER_ENV = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES")
 # Proton links prefix builtins to absolute paths in its own Wine lib dir.
 BUILTIN_LINK = re.compile(r"^/.*/lib(64)?/wine/")
@@ -239,26 +240,105 @@ def display_size(display):
     return (int(match[1]), int(match[2])) if match else None
 
 
-def renders_below_native():
+def below_native():
+    # (game size, native size) when the game is to render below native, else None.
     # Steam draws on :0 at the screen's size, and sizes the game's own X display
     # to its Maximum Game Resolution setting before it runs this wrapper.
     display = os.environ.get("DISPLAY", "")
     if not display or display.split(".")[0] == ":0":
-        return False
+        return None
     game, native = display_size(display), display_size(":0")
-    return bool(game and native and game[0] * game[1] < native[0] * native[1])
+    if game and native and game[0] * game[1] < native[0] * native[1]:
+        return game, native
+    return None
 
 
-def apply_streamlined():
+def restore_game_display(display, native):
+    # Gamescope numbers its X servers like their displays; index 1 is the game's.
+    try:
+        subprocess.run(
+            ["/usr/bin/xprop", "-display", ":0", "-root", "-f", "GAMESCOPE_XWAYLAND_MODE_CONTROL",
+             "32c", "-set", "GAMESCOPE_XWAYLAND_MODE_CONTROL",
+             f"{int(display.split('.')[0].lstrip(':'))}, {native[0]}, {native[1]}, 0"],
+            capture_output=True, timeout=3, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    for _ in range(20):
+        if display_size(display) == native:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def driver_can_shrink(settings):
+    # Older user-picked drivers would leave the game rendering at native size.
+    driver = turnip_pick(settings)
+    if driver is None:
+        library = SYSTEM_TURNIP
+    elif driver.startswith(armada_turnip.USER_PREFIX):
+        library = armada_turnip.user_library(
+            pathlib.Path.home(), driver.removeprefix(armada_turnip.USER_PREFIX))
+    else:
+        library = armada_turnip.SYSTEM_DIR / driver / "aarch64" / armada_turnip.LIBRARY
+    try:
+        return b"TU_IMAGE_SHRINK" in pathlib.Path(library).read_bytes()
+    except (OSError, TypeError):
+        return False
+
+
+def shrink_markers(game_id):
+    if not game_id:
+        return None, None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(game_id))
+    root = pathlib.Path.home() / ".local/state/odin/image-shrink"
+    return root / f"{safe}.tried", root / f"{safe}.used"
+
+
+def apply_streamlined(settings, game_id=None):
     # Steam's resolution setting is the only switch: below native turns all of
     # this on, Native leaves the game alone. Set here, not in game-tweaks.json:
     # a user's global env replaces the shipped one.
-    if not renders_below_native():
+    sizes = below_native()
+    if not sizes:
         return
+    game, native = sizes
     os.environ.setdefault("TU_FORCE_VRS", "2x2")
     # A game with a larger size saved can't find it in the mode list and may
-    # drop to 640x480, so offer only the size Steam picked.
+    # drop to 640x480, so offer only one size.
     os.environ.setdefault("PROTON_LIMIT_RESOLUTIONS", "1")
+    # Games that never load Turnip (e.g. OpenGL) would render at full native
+    # size if we restored the X display. Track whether Turnip ran a swapchain:
+    # if a prior try never touched .used, keep Steam's capped display size.
+    tried, used = shrink_markers(game_id)
+    if used is not None:
+        try:
+            used.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        os.environ.setdefault("TU_IMAGE_SHRINK_MARK", str(used))
+    skip_shrink = bool(tried and tried.exists() and not used.exists())
+    # Tell the game the screen is native size, and let the driver render its
+    # screen-sized images at the size Steam picked. The display scales them up.
+    if (not skip_shrink and "TU_IMAGE_SHRINK" not in os.environ
+            and game[0] * native[1] == game[1] * native[0]
+            and driver_can_shrink(settings)
+            and restore_game_display(os.environ["DISPLAY"], native)):
+        os.environ["TU_IMAGE_SHRINK"] = "{}x{}:{}x{}".format(*game, *native)
+        if tried is not None:
+            try:
+                tried.touch()
+            except OSError:
+                pass
+
+
+def finish_streamlined():
+    # DXVK's tiler mode records passes in a way that hides the image sizes from
+    # the driver. Runs after the user's env, which may replace DXVK_CONFIG.
+    if not os.environ.get("TU_IMAGE_SHRINK"):
+        return
+    config = os.environ.get("DXVK_CONFIG", "")
+    if "dxvk.tilerMode" not in config:
+        os.environ["DXVK_CONFIG"] = "; ".join(filter(None, (config.strip("; "), "dxvk.tilerMode = False")))
 
 
 def apply_perf(settings, game_id):
@@ -584,7 +664,7 @@ def main():
 
     # before apply_perf so the user's env settings win
     apply_hdr(settings)
-    apply_streamlined()
+    apply_streamlined(settings, game_id)
 
     if not os.environ.get("PATH"):
         os.environ["PATH"] = os.pathsep.join(SYSTEM_EXEC_PATHS)
@@ -593,6 +673,7 @@ def main():
         apply_perf(settings, game_id)
     except Exception as exc:
         print(f"armada-game-launch: perf settings skipped: {exc}", file=sys.stderr)
+    finish_streamlined()
 
     # after apply_perf so a driver override in the user's env settings wins
     try:

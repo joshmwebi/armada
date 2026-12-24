@@ -310,35 +310,76 @@ with contextlib.suppress(ValueError):
 check("unreadable Steam DB removes the game's copy", not game_db.exists())
 
 # --- armada-game-launch: streamlined mode ------------------------------------
-stream_keys = ("TU_FORCE_VRS", "PROTON_LIMIT_RESOLUTIONS", "DISPLAY")
+stream_keys = (
+    "TU_FORCE_VRS", "PROTON_LIMIT_RESOLUTIONS", "TU_IMAGE_SHRINK",
+    "TU_IMAGE_SHRINK_MARK", "DXVK_CONFIG", "DISPLAY",
+)
 saved_stream = {key: os.environ.pop(key, None) for key in stream_keys}
 real_display_size = launch.display_size
+real_driver_can_shrink = launch.driver_can_shrink
+real_restore_game_display = launch.restore_game_display
+real_shrink_markers = launch.shrink_markers
+stream_state = pathlib.Path(WORK) / "streamlined-state"
+restored = []
 
 
-def streamlined(display, sizes, **env):
+def streamlined(display, sizes, game_id=None, can_shrink=True, **env):
     for key in stream_keys:
         os.environ.pop(key, None)
     os.environ.update(env, DISPLAY=display)
+    restored.clear()
     launch.display_size = sizes.get
-    launch.apply_streamlined()
-    return os.environ.get("TU_FORCE_VRS"), os.environ.get("PROTON_LIMIT_RESOLUTIONS")
+    launch.driver_can_shrink = lambda settings: can_shrink
+    launch.restore_game_display = lambda d, n: (restored.append((d, n)) or True)
+    launch.shrink_markers = lambda gid: (
+        (stream_state / f"{gid}.tried", stream_state / f"{gid}.used") if gid else (None, None)
+    )
+    launch.apply_streamlined({}, game_id)
+    launch.finish_streamlined()
+    return (
+        os.environ.get("TU_FORCE_VRS"),
+        os.environ.get("PROTON_LIMIT_RESOLUTIONS"),
+        os.environ.get("TU_IMAGE_SHRINK"),
+        os.environ.get("DXVK_CONFIG"),
+    )
 
 
 native, capped = (1920, 1080), (1280, 720)
-check("a capped game gets the whole mode",
-      streamlined(":1", {":0": native, ":1": capped}) == ("2x2", "1"))
+check("a capped game gets the whole mode including image shrink",
+      streamlined(":1", {":0": native, ":1": capped}, game_id="100")
+      == ("2x2", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
+      and restored == [(":1", native)])
+check("a game whose first try never ran Turnip keeps Steam's 720p display",
+      streamlined(":1", {":0": native, ":1": capped}, game_id="100")
+      == ("2x2", "1", None, None)
+      and restored == []
+      and os.environ.get("TU_IMAGE_SHRINK_MARK") == str(stream_state / "100.used"))
+(stream_state / "100.used").touch()
+check("once Turnip marks .used, image shrink resumes automatically",
+      streamlined(":1", {":0": native, ":1": capped}, game_id="100")
+      == ("2x2", "1", "1280x720:1920x1080", "dxvk.tilerMode = False")
+      and restored == [(":1", native)])
+check("an older driver without TU_IMAGE_SHRINK skips display restore",
+      streamlined(":1", {":0": native, ":1": capped}, can_shrink=False)
+      == ("2x2", "1", None, None)
+      and restored == [])
 check("Native turns the whole mode off",
-      streamlined(":1", {":0": native, ":1": native}) == (None, None))
+      streamlined(":1", {":0": native, ":1": native}) == (None, None, None, None))
 check("a rotated panel at native size stays off",
-      streamlined(":1", {":0": native, ":1": (1080, 1920)}) == (None, None))
+      streamlined(":1", {":0": native, ":1": (1080, 1920)}) == (None, None, None, None))
 check("an unreadable display stays off",
-      streamlined(":1", {":0": native}) == (None, None))
+      streamlined(":1", {":0": native}) == (None, None, None, None))
 check("a game on Steam's own display stays off",
-      streamlined(":0", {":0": native}) == (None, None))
+      streamlined(":0", {":0": native}) == (None, None, None, None))
 check("launch options override each part",
       streamlined(":1", {":0": native, ":1": capped}, TU_FORCE_VRS="1x1",
-                  PROTON_LIMIT_RESOLUTIONS="0") == ("1x1", "0"))
+                  PROTON_LIMIT_RESOLUTIONS="0", TU_IMAGE_SHRINK="",
+                  DXVK_CONFIG="dxvk.tilerMode = True")
+      == ("1x1", "0", "", "dxvk.tilerMode = True"))
 launch.display_size = real_display_size
+launch.driver_can_shrink = real_driver_can_shrink
+launch.restore_game_display = real_restore_game_display
+launch.shrink_markers = real_shrink_markers
 for key, value in saved_stream.items():
     os.environ.pop(key, None)
     if value is not None:

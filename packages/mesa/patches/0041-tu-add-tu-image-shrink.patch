@@ -1,0 +1,906 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Wed, 23 Dec 2026 22:55:00 -0600
+Subject: [PATCH] tu: add TU_IMAGE_SHRINK to render below native behind the app
+
+When TU_IMAGE_SHRINK=WxH:NWxNH is set (same aspect ratio), Turnip
+creates screen-sized (and half/quarter/borderless +1 row) render
+attachments and the swapchain at the smaller size while the application
+continues to see native NWxNH coordinates. Viewports, scissors, render
+areas, blits, copies, clears, buffer-image transfers, texel fetches,
+storage images, and gl_FragCoord are adjusted transparently, and the
+smaller swapchain frame is handed directly to the display scaler.
+
+The shrink config is hashed into the shader cache key so shrink-on and
+shrink-off runs never share compiled shaders. When TU_IMAGE_SHRINK_MARK
+is set, tu_CreateSwapchainKHR touches that path so the launcher can
+detect games that never load Turnip (such as OpenGL titles) and keep
+them on Steam's capped display size.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 22e37f4..43a48a8 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "tu_clear_blit.h"
++#include "tu_shrink.h"
+ 
+ #include "nir/nir_builder.h"
+ #include "util/format_r11g11b10f.h"
+@@ -2902,6 +2903,26 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+ 
++   STACK_ARRAY(VkImageBlit2, shrunk_regions, pBlitImageInfo->regionCount);
++   VkBlitImageInfo2 shrunk_info = *pBlitImageInfo;
++   if (src_image->shrunk || dst_image->shrunk) {
++      for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
++         shrunk_regions[i] = pBlitImageInfo->pRegions[i];
++         for (unsigned c = 0; c < 2; c++) {
++            if (src_image->shrunk) {
++               shrunk_regions[i].srcOffsets[c].x = tu_shrink_up(shrunk_regions[i].srcOffsets[c].x);
++               shrunk_regions[i].srcOffsets[c].y = tu_shrink_up(shrunk_regions[i].srcOffsets[c].y);
++            }
++            if (dst_image->shrunk) {
++               shrunk_regions[i].dstOffsets[c].x = tu_shrink_up(shrunk_regions[i].dstOffsets[c].x);
++               shrunk_regions[i].dstOffsets[c].y = tu_shrink_up(shrunk_regions[i].dstOffsets[c].y);
++            }
++         }
++      }
++      shrunk_info.pRegions = shrunk_regions;
++      pBlitImageInfo = &shrunk_info;
++   }
++
+    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
+       /* can't blit both depth and stencil at once with D32_S8
+        * TODO: more advanced 3D blit path to support it instead?
+@@ -2923,6 +2944,7 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    if (dst_image->lrz_layout.lrz_total_size) {
+       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
+    }
++   STACK_ARRAY_FINISH(shrunk_regions);
+ }
+ TU_GENX(tu_CmdBlitImage2);
+ 
+@@ -3079,6 +3101,86 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+    ops->teardown(cmd, cs);
+ }
+ 
++template <chip CHIP>
++static void
++tu_shrink_buffer_copy(struct tu_cmd_buffer *cmd, struct tu_image *image,
++                      struct tu_buffer *buffer, const VkBufferImageCopy2 *info,
++                      bool to_image, bool *unaligned_store)
++{
++   struct tu_cs *cs = &cmd->cs;
++   const struct blit_ops *ops = &r3d_ops<CHIP>;
++   const VkImageAspectFlags aspect = info->imageSubresource.aspectMask;
++   enum pipe_format format = copy_format(image->vk.format, aspect);
++   enum pipe_format buf_format = format;
++   if (image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
++       aspect == VK_IMAGE_ASPECT_STENCIL_BIT)
++      buf_format = PIPE_FORMAT_S8_UINT;
++
++   const VkExtent3D extent = info->imageExtent;
++   const uint32_t block = util_format_get_blocksize(buf_format);
++   const uint32_t pitch = (info->bufferRowLength ?: extent.width) * block;
++   const uint32_t layer_size = (info->bufferImageHeight ?: extent.height) * pitch;
++   const uint64_t va = vk_buffer_address(&buffer->vk, info->bufferOffset);
++   const uint32_t layers =
++      vk_image_subresource_layer_count(&image->vk, &info->imageSubresource);
++
++   if (image->layout[0].nr_samples > 1) {
++      tu_shrink_log_once("SKIPPED buffer copy: fmt %d pitch %u offset %u\n",
++                         image->vk.format, pitch, (unsigned) (va & 63));
++      return;
++   }
++   tu_shrink_log_once("buffer copy: fmt %d aspect %u %s %ux%u mip %u\n",
++                      image->vk.format, aspect, to_image ? "in" : "out",
++                      extent.width, extent.height, info->imageSubresource.mipLevel);
++
++   const VkRect2D r = tu_shrink_rect((VkRect2D) {
++      { info->imageOffset.x, info->imageOffset.y }, { extent.width, extent.height } });
++
++   if (to_image) {
++      ops->setup(cmd, cs, buf_format, format, aspect, R3D_COPY, false,
++                 image->layout[0].ubwc, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
++   } else {
++      handle_buffer_unaligned_store<CHIP>(cmd, va, layer_size * layers, unaligned_store);
++      ops->setup(cmd, cs, format, buf_format, VK_IMAGE_ASPECT_COLOR_BIT, R3D_COPY,
++                 false, false, VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
++   }
++
++   struct fdl6_view view;
++   tu_image_view_copy<CHIP>(&view, image, format, &info->imageSubresource, 0);
++   for (uint32_t i = 0; i < layers; i++) {
++      const uint64_t layer_va = va + (uint64_t) layer_size * i;
++      /* the hardware wants aligned rows, otherwise copy them one by one */
++      const bool by_row = pitch & 63;
++      const uint32_t rows = !by_row ? 1 : to_image ? r.extent.height : extent.height;
++      for (uint32_t y = 0; y < rows; y++) {
++         const uint32_t buf_y =
++            !by_row ? 0 : to_image ? MIN2((uint32_t) ((y + 0.5f) / tu_shrink_scale()), extent.height - 1) : y;
++         const uint64_t row_va = layer_va + (uint64_t) buf_y * pitch;
++         const float x = (row_va & 63) / block;
++         const float buf_h = by_row ? 1 : extent.height;
++         const float img_y = r.offset.y + (!by_row ? 0 : to_image ? y : y * tu_shrink_scale());
++         const float img_h = !by_row ? r.extent.height : to_image ? 1 : tu_shrink_scale();
++         const float buf[] = { x, 0, x + extent.width, buf_h };
++         const float img[] = { (float) r.offset.x, img_y,
++                               (float) (r.offset.x + r.extent.width), img_y + img_h };
++         const float *d = to_image ? img : buf, *s = to_image ? buf : img;
++         const float coords[] = { d[0], d[1], s[0], s[1], d[2], d[3], s[2], s[3] };
++
++         if (to_image) {
++            ops->dst(cs, &view, i, buf_format);
++            ops->src_buffer(cmd, cs, buf_format, row_va & ~63ull, align(pitch, 64),
++                            x + extent.width, buf_h, format);
++         } else {
++            ops->src(cmd, cs, &view, i, VK_FILTER_NEAREST, buf_format);
++            ops->dst_buffer(cs, buf_format, row_va & ~63ull, align(pitch, 64), format);
++         }
++         r3d_coords_raw(cmd, cs, coords);
++         ops->run(cmd, cs);
++      }
++   }
++   ops->teardown(cmd, cs);
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+@@ -3091,6 +3193,10 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
+ 
+    for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i)
++      if (dst_image->shrunk)
++         tu_shrink_buffer_copy<CHIP>(cmd, dst_image, src_buffer,
++                                     pCopyBufferToImageInfo->pRegions + i, true, NULL);
++      else
+       tu_copy_buffer_to_image<CHIP>(cmd, src_buffer, dst_image,
+                               pCopyBufferToImageInfo->pRegions + i);
+ 
+@@ -3314,6 +3420,11 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+ 
+    bool unaligned_store = false;
+    for (unsigned i = 0; i < pCopyImageToBufferInfo->regionCount; ++i)
++      if (src_image->shrunk)
++         tu_shrink_buffer_copy<CHIP>(cmd, src_image, dst_buffer,
++                                     pCopyImageToBufferInfo->pRegions + i, false,
++                                     &unaligned_store);
++      else
+       tu_copy_image_to_buffer<CHIP>(cmd, src_image, dst_buffer,
+                               pCopyImageToBufferInfo->pRegions + i,
+                               &unaligned_store);
+@@ -3677,6 +3788,52 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
+ 
++   if (src_image->shrunk != dst_image->shrunk) {
++      tu_shrink_log_once("COPY between sizes: fmt %d to %d, small source %d\n",
++                         src_image->vk.format, dst_image->vk.format, src_image->shrunk);
++      for (uint32_t i = 0; i < pCopyImageInfo->regionCount; ++i) {
++         const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
++         const VkImageBlit2 blit = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
++            .srcSubresource = r->srcSubresource,
++            .srcOffsets = { r->srcOffset,
++                            { (int32_t) (r->srcOffset.x + r->extent.width),
++                              (int32_t) (r->srcOffset.y + r->extent.height),
++                              (int32_t) (r->srcOffset.z + r->extent.depth) } },
++            .dstSubresource = r->dstSubresource,
++            .dstOffsets = { r->dstOffset,
++                            { (int32_t) (r->dstOffset.x + r->extent.width),
++                              (int32_t) (r->dstOffset.y + r->extent.height),
++                              (int32_t) (r->dstOffset.z + r->extent.depth) } },
++         };
++         const VkBlitImageInfo2 info = {
++            .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
++            .srcImage = pCopyImageInfo->srcImage,
++            .srcImageLayout = pCopyImageInfo->srcImageLayout,
++            .dstImage = pCopyImageInfo->dstImage,
++            .dstImageLayout = pCopyImageInfo->dstImageLayout,
++            .regionCount = 1,
++            .pRegions = &blit,
++            .filter = VK_FILTER_NEAREST,
++         };
++         tu_CmdBlitImage2<CHIP>(commandBuffer, &info);
++      }
++      return;
++   }
++
++   STACK_ARRAY(VkImageCopy2, shrunk_regions, pCopyImageInfo->regionCount);
++   VkCopyImageInfo2 shrunk_info = *pCopyImageInfo;
++   if (src_image->shrunk) {
++      for (uint32_t i = 0; i < pCopyImageInfo->regionCount; ++i) {
++         shrunk_regions[i] = pCopyImageInfo->pRegions[i];
++         VkExtent3D extent = shrunk_regions[i].extent;
++         tu_shrink_box(&shrunk_regions[i].dstOffset, &extent);
++         tu_shrink_box(&shrunk_regions[i].srcOffset, &shrunk_regions[i].extent);
++      }
++      shrunk_info.pRegions = shrunk_regions;
++      pCopyImageInfo = &shrunk_info;
++   }
++
+    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
+                           dst_image->vk.format);
+ 
+@@ -3701,6 +3858,7 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    }
+ 
+    trace_end_copy_image(&cmd->trace, &cmd->cs);
++   STACK_ARRAY_FINISH(shrunk_regions);
+ }
+ TU_GENX(tu_CmdCopyImage2);
+ 
+@@ -4147,7 +4305,15 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
+               VK_SAMPLE_COUNT_1_BIT);
+ 
+    for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
+-      const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
++      VkImageResolve2 shrunk_region = pResolveImageInfo->pRegions[i];
++      const VkImageResolve2 *info = &shrunk_region;
++      if (src_image->shrunk != dst_image->shrunk)
++         tu_shrink_log_once("RESOLVE between sizes\n");
++      if (src_image->shrunk) {
++         VkExtent3D extent = shrunk_region.extent;
++         tu_shrink_box(&shrunk_region.dstOffset, &extent);
++         tu_shrink_box(&shrunk_region.srcOffset, &shrunk_region.extent);
++      }
+       uint32_t layers = MAX2(info->extent.depth,
+                              vk_image_subresource_layer_count(&dst_image->vk,
+                                                               &info->dstSubresource));
+@@ -5329,6 +5495,15 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   STACK_ARRAY(VkClearRect, shrunk_rects, rectCount);
++   if (cmd->state.shrink) {
++      for (uint32_t i = 0; i < rectCount; i++) {
++         shrunk_rects[i] = pRects[i];
++         shrunk_rects[i].rect = tu_shrink_rect(pRects[i].rect);
++      }
++      pRects = shrunk_rects;
++   }
++
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+          continue;
+@@ -5348,6 +5523,7 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
+       tu_clear_attachments<CHIP>(cmd, attachmentCount, pAttachments,
+                                  rectCount, pRects);
+    }
++   STACK_ARRAY_FINISH(shrunk_rects);
+ }
+ TU_GENX(tu_CmdClearAttachments);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 4f2b263..fea2cf5 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_cmd_buffer.h"
++#include "tu_shrink.h"
+ 
+ #include "vk_common_entrypoints.h"
+ #include "vk_log.h"
+@@ -7323,6 +7324,45 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   VkRenderingInfo shrunk_info;
++   if (tu_shrink_enabled()) {
++      unsigned small = 0, full = 0;
++      auto count = [&](const VkRenderingAttachmentInfo *att) {
++         if (!att || !att->imageView)
++            return;
++         VK_FROM_HANDLE(tu_image_view, view, att->imageView);
++         if (view->image->shrunk)
++            small++;
++         else
++            full++;
++      };
++      for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
++         count(&pRenderingInfo->pColorAttachments[i]);
++      count(pRenderingInfo->pDepthAttachment);
++      if (small && full)
++         {
++            tu_shrink_log_once("MIXED pass: %u small, %u full\n", small, full);
++            for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
++               VK_FROM_HANDLE(tu_image_view, v, pRenderingInfo->pColorAttachments[i].imageView);
++               if (v)
++                  tu_shrink_log_once("  color fmt %d %ux%u usage 0x%x\n", v->image->vk.format,
++                                     v->image->vk.extent.width, v->image->vk.extent.height,
++                                     (unsigned) v->image->vk.usage);
++            }
++         }
++      if ((small > 0) != cmd->state.shrink) {
++         cmd->state.shrink = small > 0;
++         cmd->state.dirty |= TU_CMD_DIRTY_FDM;
++      }
++      if (small) {
++         shrunk_info = *pRenderingInfo;
++         shrunk_info.renderArea = tu_shrink_rect(pRenderingInfo->renderArea);
++         pRenderingInfo = &shrunk_info;
++      }
++      if (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
++         tu_shrink_log_once("SECONDARY pass\n");
++   }
++
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+ 
+@@ -8492,9 +8532,11 @@ tu_emit_fdm_params(struct tu_cmd_buffer *cmd,
+                                       TU_FDM_SKIP_BINNING,
+                                       fdm_apply_fs_params, state);
+       } else {
++         /* 3 is a marker, see lower_fdm_instr() */
++         const uint32_t size = cmd->state.shrink ? 3 : 1;
+          for (unsigned i = 0; i < DIV_ROUND_UP((num_units - 1), 2); i++) {
+-            tu_cs_emit(cs, 1);
+-            tu_cs_emit(cs, 1);
++            tu_cs_emit(cs, size);
++            tu_cs_emit(cs, size);
+             tu_cs_emit(cs, fui(0.0f));
+             tu_cs_emit(cs, fui(0.0f));
+             if (i * 2 + 1 < num_units - 1) {
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 4b289c7..fde6151 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -632,6 +632,7 @@ struct tu_cmd_state
+    VkImageAspectFlags pipeline_feedback_loops;
+    bool pipeline_writes_shading_rate;
+    bool pipeline_reads_shading_rate;
++   bool shrink; /* the bound attachments are 2/3 size */
+    bool pipeline_force_vrs;
+    bool pipeline_accesses_smask;
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d2bca66..4612158 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_device.h"
++#include "tu_shrink.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+@@ -126,6 +127,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
+    _mesa_blake3_update(&ctx, &device->compiler_options,
+                        sizeof(device->compiler_options));
++   if (tu_shrink_enabled())
++      _mesa_blake3_update(&ctx, tu_shrink_get(), sizeof(struct tu_shrink_config));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 57496d3..96e7eec 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -312,6 +312,8 @@ struct tu_virtio_device;
+ struct tu_device
+ {
+    struct vk_device vk;
++
++   bool shrink_swapchain; /* the current swapchain is 2/3 size */
+    struct tu_instance *instance;
+ 
+    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 61052c3..47914da 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -30,6 +30,7 @@
+ #include "tu_formats.h"
+ #include "tu_lrz.h"
+ #include "tu_rmv.h"
++#include "tu_shrink.h"
+ #include "tu_subsampled_image.h"
+ #include "tu_wsi.h"
+ 
+@@ -1028,11 +1029,29 @@ tu_CreateImage(VkDevice _device,
+                                                pImage);
+    }
+ 
++   VkImageCreateInfo shrunk_info;
++   bool shrunk = tu_shrink_image_info(pCreateInfo, &shrunk_info);
++   /* See tu_CreateSwapchainKHR(): the application believes these are 1080p. */
++   if (device->shrink_swapchain &&
++       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA))
++      shrunk = true;
++   if (tu_shrink_enabled() && pCreateInfo->extent.width >= 480 &&
++       (pCreateInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
++                              VK_IMAGE_USAGE_STORAGE_BIT)))
++      tu_shrink_log("image %ux%u fmt %d usage 0x%x mips %u samples %u %s\n",
++                    pCreateInfo->extent.width, pCreateInfo->extent.height,
++                    pCreateInfo->format, pCreateInfo->usage,
++                    pCreateInfo->mipLevels, pCreateInfo->samples,
++                    shrunk ? "SHRUNK" : "kept");
++   pCreateInfo = &shrunk_info;
++
+    struct tu_image *image = static_cast<struct tu_image *>(
+       vk_image_create(&device->vk, pCreateInfo, alloc, sizeof(*image)));
+ 
+    if (!image)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   image->shrunk = shrunk;
+ 
+    if (vk_image_is_android_native_buffer_alias(&image->vk) ||
+        vk_image_is_android_hardware_buffer(&image->vk)) {
+@@ -1502,8 +1521,10 @@ tu_GetDeviceImageMemoryRequirements(
+ 
+    struct tu_image image = {0};
+ 
+-   vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+-   TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
++   VkImageCreateInfo shrunk_info;
++   tu_shrink_image_info(pInfo->pCreateInfo, &shrunk_info);
++   vk_image_init(&device->vk, &image.vk, &shrunk_info);
++   TU_CALLX(device, tu_image_init)(device, &image, &shrunk_info, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+ 
+    tu_get_image_memory_requirements(device, &image, pMemoryRequirements);
+ }
+@@ -1519,8 +1540,10 @@ tu_GetDeviceImageSparseMemoryRequirements(
+ 
+    struct tu_image image = {0};
+ 
+-   vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+-   TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
++   VkImageCreateInfo shrunk_info;
++   tu_shrink_image_info(pInfo->pCreateInfo, &shrunk_info);
++   vk_image_init(&device->vk, &image.vk, &shrunk_info);
++   TU_CALLX(device, tu_image_init)(device, &image, &shrunk_info, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+ 
+    tu_get_image_sparse_memory_requirements(device, &image,
+                                            pSparseMemoryRequirementCount,
+@@ -1610,8 +1633,10 @@ tu_GetDeviceImageSubresourceLayoutKHR(VkDevice _device,
+ 
+    struct tu_image image = {0};
+ 
+-   vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
+-   TU_CALLX(device, tu_image_init)(device, &image, pInfo->pCreateInfo, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
++   VkImageCreateInfo shrunk_info;
++   tu_shrink_image_info(pInfo->pCreateInfo, &shrunk_info);
++   vk_image_init(&device->vk, &image.vk, &shrunk_info);
++   TU_CALLX(device, tu_image_init)(device, &image, &shrunk_info, DRM_FORMAT_MOD_INVALID, NULL, TU_IMAGE_ID_NONE);
+ 
+    tu_get_image_subresource_layout(&image, pInfo->pSubresource, pLayout);
+ }
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+index 132ce2f..f10d87b 100644
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -27,6 +27,9 @@ struct tu_image
+ {
+    struct vk_image vk;
+ 
++   /* Created at 2/3 of the size the application asked for. */
++   bool shrunk;
++
+    struct fdl_layout layout[3];
+    uint64_t subsampled_metadata_offset;
+    uint64_t total_size;
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 68f9598..4c79e5c 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_pipeline.h"
++#include "tu_shrink.h"
+ 
+ #include "nir/nir.h"
+ #include "nir/nir_builder.h"
+@@ -4329,11 +4330,26 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+ #undef tu6_emit_vertex_stride
+ #undef tu6_vertex_stride_size
+ 
++   struct vk_viewport_state shrunk_vp;
++   const struct vk_viewport_state *vp = &cmd->vk.dynamic_graphics_state.vp;
++   if (cmd->state.shrink) {
++      const float scale = tu_shrink_scale();
++      shrunk_vp = *vp;
++      for (unsigned i = 0; i < vp->viewport_count; i++) {
++         shrunk_vp.viewports[i].x *= scale;
++         shrunk_vp.viewports[i].y *= scale;
++         shrunk_vp.viewports[i].width *= scale;
++         shrunk_vp.viewports[i].height *= scale;
++      }
++      for (unsigned i = 0; i < vp->scissor_count; i++)
++         shrunk_vp.scissors[i] = tu_shrink_rect(vp->scissors[i]);
++      vp = &shrunk_vp;
++   }
++
+    DRAW_STATE_FDM(viewport, TU_DYNAMIC_STATE_VIEWPORT,
+-                  &cmd->vk.dynamic_graphics_state.vp,
++                  vp,
+                   &cmd->vk.dynamic_graphics_state.rs);
+-   DRAW_STATE_FDM(scissor, TU_DYNAMIC_STATE_SCISSOR,
+-                  &cmd->vk.dynamic_graphics_state.vp);
++   DRAW_STATE_FDM(scissor, TU_DYNAMIC_STATE_SCISSOR, vp);
+    DRAW_STATE(sample_locations,
+               TU_DYNAMIC_STATE_SAMPLE_LOCATIONS,
+               cmd->vk.dynamic_graphics_state.ms.sample_locations_enable,
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index c00089f..b4df6f3 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include "tu_shader.h"
++#include "tu_shrink.h"
++#include "nir/nir_builtin_builder.h"
+ 
+ #include <initializer_list>
+ 
+@@ -196,6 +198,121 @@ tu_nir_lower_softfloat64(struct tu_device *dev, nir_shader *nir)
+    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
+ }
+ 
++static nir_def *
++tu_nir_is_shrunk(nir_builder *b, nir_def *size)
++{
++   nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
++   nir_def *shrunk = nir_imm_false(b);
++   const struct tu_shrink_config *cfg = tu_shrink_get();
++   for (unsigned i = 0; i < cfg->count; i++)
++      shrunk = nir_ior(b, shrunk,
++                       nir_iand(b, nir_ieq_imm(b, w, cfg->sizes[i].small.width),
++                                nir_ieq_imm(b, h, cfg->sizes[i].small.height)));
++   return shrunk;
++}
++
++static nir_def *
++tu_nir_shrink_coord(nir_builder *b, nir_def *coord, nir_def *shrunk)
++{
++   nir_def *c[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < coord->num_components; i++) {
++      c[i] = nir_channel(b, coord, i);
++      if (i < 2) {
++         nir_def *f = nir_fadd_imm(b, nir_i2f32(b, c[i]), 0.5);
++         f = nir_ffloor(b, nir_fmul_imm(b, f, tu_shrink_scale()));
++         c[i] = nir_bcsel(b, shrunk, nir_f2i32(b, f), c[i]);
++      }
++   }
++   return nir_vec(b, c, coord->num_components);
++}
++
++static nir_def *
++tu_nir_unshrink_size(nir_builder *b, nir_def *size)
++{
++   nir_def *w = nir_channel(b, size, 0), *h = nir_channel(b, size, 1);
++   nir_def *c[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < size->num_components; i++)
++      c[i] = nir_channel(b, size, i);
++   const struct tu_shrink_config *cfg = tu_shrink_get();
++   for (unsigned i = 0; i < cfg->count; i++) {
++      nir_def *match = nir_iand(b, nir_ieq_imm(b, w, cfg->sizes[i].small.width),
++                                nir_ieq_imm(b, h, cfg->sizes[i].small.height));
++      c[0] = nir_bcsel(b, match, nir_imm_int(b, cfg->sizes[i].full.width), c[0]);
++      c[1] = nir_bcsel(b, match, nir_imm_int(b, cfg->sizes[i].full.height), c[1]);
++   }
++   return nir_vec(b, c, size->num_components);
++}
++
++/* Same for storage images. A compute shader still runs once per full-size
++ * pixel, so neighbors write the same texel and one of them wins.
++ */
++static bool
++tu_nir_shrink_image(nir_builder *b, nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_deref_size:
++      break;
++   default:
++      return false;
++   }
++   if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_2D)
++      return false;
++
++   if (intr->intrinsic == nir_intrinsic_image_deref_size) {
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_def *fixed = tu_nir_unshrink_size(b, &intr->def);
++      nir_def_rewrite_uses_after(&intr->def, fixed);
++      return true;
++   }
++
++   b->cursor = nir_before_instr(&intr->instr);
++   const bool array = nir_intrinsic_image_array(intr);
++   nir_def *size = nir_image_deref_size(b, array ? 3 : 2, 32, intr->src[0].ssa,
++                                        nir_imm_int(b, 0),
++                                        .image_dim = GLSL_SAMPLER_DIM_2D,
++                                        .image_array = array);
++   nir_src_rewrite(&intr->src[1],
++                   tu_nir_shrink_coord(b, intr->src[1].ssa,
++                                       tu_nir_is_shrunk(b, size)));
++   return true;
++}
++
++/* The application works in full-size pixels, so correct texel fetches from
++ * and size queries of shrunk images. They are recognized by their size.
++ */
++static bool
++tu_nir_shrink_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type == nir_instr_type_intrinsic)
++      return tu_nir_shrink_image(b, nir_instr_as_intrinsic(instr));
++   if (instr->type != nir_instr_type_tex)
++      return false;
++
++   nir_tex_instr *tex = nir_instr_as_tex(instr);
++   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++       tex->sampler_dim != GLSL_SAMPLER_DIM_MS)
++      return false;
++
++   const bool fetch = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
++   if (!fetch && tex->op != nir_texop_txs)
++      return false;
++
++   if (fetch) {
++      b->cursor = nir_before_instr(instr);
++      nir_def *shrunk = tu_nir_is_shrunk(b, nir_get_texture_size(b, tex));
++      nir_tex_src *coord = &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)];
++      nir_src_rewrite(&coord->src, tu_nir_shrink_coord(b, coord->src.ssa, shrunk));
++   } else {
++      b->cursor = nir_after_instr(instr);
++      nir_def_rewrite_uses_after(&tex->def, tu_nir_unshrink_size(b, &tex->def));
++   }
++   return true;
++}
++
+ nir_shader *
+ tu_spirv_to_nir(struct tu_device *dev,
+                 void *mem_ctx,
+@@ -271,6 +388,10 @@ tu_spirv_to_nir(struct tu_device *dev,
+       NIR_PASS(_, nir, tu_nir_lower_ray_queries);
+    }
+ 
++   if (tu_shrink_enabled())
++      NIR_PASS(_, nir, nir_shader_instructions_pass, tu_nir_shrink_instr,
++               nir_metadata_control_flow, NULL);
++
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+ 
+@@ -1757,7 +1878,14 @@ lower_fdm_instr(struct nir_builder *b, nir_instr *instr, void *data)
+       nir_def *unscaled_xy = nir_trim_vector(b, unscaled_coord, 2);
+       nir_def *xy = unscaled_xy;
+       if (options->adjust_fragcoord)
+-         xy = nir_fmul(b, nir_fsub(b, unscaled_xy, frag_offset), nir_i2f32(b, frag_size));
++{
++         nir_def *size = nir_i2f32(b, frag_size);
++         /* A size of 3 marks a pass that is drawn smaller. */
++         if (tu_shrink_enabled())
++            size = nir_bcsel(b, nir_ieq_imm(b, frag_size, 3),
++                             nir_imm_float(b, 1.0f / tu_shrink_scale()), size);
++         xy = nir_fmul(b, nir_fsub(b, unscaled_xy, frag_offset), size);
++      }
+ 
+       if (intrin->intrinsic == nir_intrinsic_load_frag_coord) {
+          return nir_vec4(b,
+@@ -3593,7 +3721,7 @@ tu_lower_nir(struct tu_device *dev,
+       .num_views = MAX2(key->multiview_mask ?
+                         util_last_bit(key->multiview_mask) :
+                         key->max_fdm_layers, 1),
+-      .adjust_fragcoord = key->fragment_density_map,
++      .adjust_fragcoord = key->fragment_density_map || tu_shrink_enabled(),
+       .use_layer = !key->multiview_mask || !has_hw_multiview,
+       .adjust_gmem_fragcoord = key->fragment_density_map && key->custom_resolve,
+       .gmem_depth_stencil =
+diff --git a/src/freedreno/vulkan/tu_shrink.h b/src/freedreno/vulkan/tu_shrink.h
+new file mode 100644
+index 0000000..7d755d3
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_shrink.h
+@@ -0,0 +1,152 @@
++/* Render at 2/3 size behind the application's back. SPDX-License-Identifier: MIT */
++#ifndef TU_SHRINK_H
++#define TU_SHRINK_H
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "vulkan/vulkan_core.h"
++
++struct tu_shrink_config {
++   uint32_t num, den; /* small height / full height */
++   unsigned count;
++   struct {
++      VkExtent2D full, small;
++   } sizes[4];
++};
++
++/* TU_IMAGE_SHRINK=1280x720 or TU_IMAGE_SHRINK=1280x720:1920x1080 (real size,
++ * size the application is told). Both need the same shape.
++ */
++static inline const struct tu_shrink_config *
++tu_shrink_get(void)
++{
++   static const struct tu_shrink_config config = [] {
++      struct tu_shrink_config c = {};
++      unsigned w = 0, h = 0, W = 1920, H = 1080;
++      const char *env = getenv("TU_IMAGE_SHRINK");
++      if (!env || sscanf(env, "%ux%u:%ux%u", &w, &h, &W, &H) < 2 || !w || !h ||
++          h >= H || W > 16384 || H > 16384 || w * H != W * h)
++         return c;
++      c.num = h;
++      c.den = H;
++      /* Full, half and quarter size, when they divide exactly. */
++      for (unsigned d = 1; d <= 4; d *= 2) {
++         if (W % d || H % d || w % d || h % d)
++            break;
++         c.sizes[c.count].full = { W / d, H / d };
++         c.sizes[c.count++].small = { w / d, h / d };
++      }
++      /* Borderless windows are sometimes one row taller than the screen. */
++      c.sizes[c.count].full = { W, H + 1 };
++      c.sizes[c.count++].small = { w, h + 1 };
++      return c;
++   }();
++   return &config;
++}
++
++static inline bool
++tu_shrink_enabled(void)
++{
++   return tu_shrink_get()->count > 0;
++}
++
++static inline float
++tu_shrink_scale(void)
++{
++   return (float) tu_shrink_get()->num / tu_shrink_get()->den;
++}
++
++#define tu_shrink_log(...)                                                    \
++   do {                                                                       \
++      static const char *path = getenv("TU_IMAGE_SHRINK_LOG");                \
++      if (path) {                                                             \
++         FILE *f = fopen(path, "a");                                          \
++         if (f) {                                                             \
++            fprintf(f, __VA_ARGS__);                                          \
++            fclose(f);                                                        \
++         }                                                                    \
++      }                                                                       \
++   } while (0)
++
++#define tu_shrink_log_once(...)                                               \
++   do {                                                                       \
++      static int n;                                                           \
++      if (n < 5) {                                                            \
++         n++;                                                                 \
++         tu_shrink_log(__VA_ARGS__);                                          \
++      }                                                                       \
++   } while (0)
++
++/* The small size for a full-size image, or NULL. */
++static inline const VkExtent2D *
++tu_shrink_size(uint32_t w, uint32_t h)
++{
++   const struct tu_shrink_config *c = tu_shrink_get();
++   for (unsigned i = 0; i < c->count; i++) {
++      if (c->sizes[i].full.width == w && c->sizes[i].full.height == h)
++         return &c->sizes[i].small;
++   }
++   return NULL;
++}
++
++static inline bool
++tu_shrink_image_info(const VkImageCreateInfo *in, VkImageCreateInfo *out)
++{
++   *out = *in;
++   const VkExtent2D *small = tu_shrink_size(in->extent.width, in->extent.height);
++   if (!small || in->imageType != VK_IMAGE_TYPE_2D)
++      return false;
++
++   bool plain = in->tiling == VK_IMAGE_TILING_OPTIMAL &&
++                !(in->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
++   for (const VkBaseInStructure *p = (const VkBaseInStructure *) in->pNext; p;
++        p = p->pNext)
++      plain &= p->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
++   if (!plain ||
++       !(in->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
++      return false;
++
++   out->extent.width = small->width;
++   out->extent.height = small->height;
++   return true;
++}
++
++static inline int32_t
++tu_shrink_down(int64_t v)
++{
++   const int64_t n = tu_shrink_get()->num, d = tu_shrink_get()->den;
++   return v >= 0 ? v * n / d : -((-v * n + d - 1) / d);
++}
++
++static inline int32_t
++tu_shrink_up(int64_t v)
++{
++   const int64_t n = tu_shrink_get()->num, d = tu_shrink_get()->den;
++   return v >= 0 ? (v * n + d - 1) / d : -(-v * n / d);
++}
++
++static inline VkRect2D
++tu_shrink_rect(VkRect2D r)
++{
++   VkRect2D o;
++   o.offset.x = tu_shrink_down(r.offset.x);
++   o.offset.y = tu_shrink_down(r.offset.y);
++   o.extent.width = tu_shrink_up((int64_t) r.offset.x + r.extent.width) - o.offset.x;
++   o.extent.height = tu_shrink_up((int64_t) r.offset.y + r.extent.height) - o.offset.y;
++   return o;
++}
++
++static inline void
++tu_shrink_box(VkOffset3D *offset, VkExtent3D *extent)
++{
++   VkRect2D r = tu_shrink_rect((VkRect2D) { { offset->x, offset->y },
++                                            { extent->width, extent->height } });
++   offset->x = r.offset.x;
++   offset->y = r.offset.y;
++   extent->width = r.extent.width;
++   extent->height = r.extent.height;
++}
++
++#endif
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 4db6d5e..38dac57 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -14,6 +14,39 @@
+ #include "wsi_common_drm.h"
+ 
+ #include "tu_device.h"
++#include "tu_entrypoints.h"
++#include "tu_shrink.h"
++#include "wsi_common_entrypoints.h"
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_CreateSwapchainKHR(VkDevice _device,
++                      const VkSwapchainCreateInfoKHR *pCreateInfo,
++                      const VkAllocationCallbacks *pAllocator,
++                      VkSwapchainKHR *pSwapchain)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   VkSwapchainCreateInfoKHR info = *pCreateInfo;
++
++   const char *mark = getenv("TU_IMAGE_SHRINK_MARK");
++   if (mark && *mark) {
++      FILE *f = fopen(mark, "w");
++      if (f)
++         fclose(f);
++   }
++   const VkExtent2D *small =
++      tu_shrink_size(info.imageExtent.width, info.imageExtent.height);
++   /* only the whole screen, not a window of half that size */
++   if (small && info.imageExtent.width != tu_shrink_get()->sizes[0].full.width)
++      small = NULL;
++   device->shrink_swapchain = small != NULL;
++   if (tu_shrink_enabled())
++      tu_shrink_log("swapchain %ux%u %s\n", info.imageExtent.width,
++                    info.imageExtent.height,
++                    device->shrink_swapchain ? "SHRUNK" : "kept");
++   if (small)
++      info.imageExtent = *small;
++   return wsi_CreateSwapchainKHR(_device, &info, pAllocator, pSwapchain);
++}
+ 
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ tu_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
