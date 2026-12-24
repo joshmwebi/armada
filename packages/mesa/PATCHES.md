@@ -114,3 +114,9 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0042-tu-shade-at-full-rate-when-there-is-time.patch`
   source: armada
   affects: a7xx gen2 and newer (Turnip; tested on A740 only) with `TU_FORCE_VRS=auto`; picks full, 2x1 or 2x2 shading from the GPU time each frame needs (target 60 FPS, `TU_VRS_TARGET_FPS` changes it, `TU_VRS_LOG=FILE` shows its choices). All GPUs with `TU_IMAGE_SHRINK`: sharper mip levels to match the size the application sees
+- `patches/0043-tu-remember-the-gpu-time-per-frame.patch`
+  source: armada
+  affects: a7xx gen2 and newer (Turnip) with `TU_FORCE_VRS=auto` and `TU_FRAME_COST_FILE=FILE`; keeps a count of how much GPU time frames needed, which `armada-game-launch` uses to pick the render size
+- `patches/0044-tu-share-compiled-shaders-between-shrink-sizes.patch`
+  source: armada
+  affects: all GPUs (Turnip); `TU_IMAGE_SHRINK` no longer has a shader cache of its own per size, so Steam's prepared shaders are used
