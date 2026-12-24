@@ -280,14 +280,14 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 index 4f2b263..fea2cf5 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -8,6 +8,7 @@
-  */
- 
- #include "tu_cmd_buffer.h"
+@@ -26,6 +26,7 @@
+ #include "tu_knl.h"
+ #include "tu_perfetto.h"
+ #include "tu_scratch_ram.h"
 +#include "tu_shrink.h"
- 
- #include "vk_common_entrypoints.h"
- #include "vk_log.h"
+ #include "tu_subsampled_image.h"
+ #include "tu_tile_config.h"
+ #include "tu_tracepoints.h"
 @@ -7323,6 +7324,45 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
  {
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
