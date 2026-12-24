@@ -24,7 +24,7 @@ BACKLIGHT_DIR = Path("/sys/class/backlight/backlight")
 STATE_DIR = Path.home() / ".local/state/odin-ext-brightness"
 MIN_GAIN = 0.003
 POLL_S = 0.25
-REASSERT_S = 60  # Steam sets its own gain while it starts
+REASSERT_S = 60  # Steam sets its own gain while it starts and after a sleep
 
 
 def read_int(path: Path, default: int | None = None) -> int | None:
@@ -133,8 +133,13 @@ def gamescope_pid() -> int | None:
 def set_gain(gain: float) -> None:
     gain = max(MIN_GAIN, min(1.0, gain))
     xprop_set("GAMESCOPE_SDR_INPUT_GAIN", struct.unpack("<I", struct.pack("<f", gain))[0])
-    # Direct scanout skips the gain, so composite only while dimmed.
-    xprop_set("GAMESCOPE_COMPOSITE_FORCE", 1 if gain < 1.0 else 0)
+    # The display chip applies the gain itself, and gamescope composites by itself when it
+    # can't. Forcing it here cost games about 9% and turned the display chip's sharpener off.
+
+
+def time_asleep() -> float:
+    """Seconds spent suspended since boot."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
 def apply_external(fraction: float, bus: int | None) -> str:
@@ -161,11 +166,15 @@ def watch() -> None:
     compositor = gamescope_pid()
     tick = 0
     reassert_until = time.monotonic() + REASSERT_S
+    asleep = time_asleep()
     try:
         while True:
             tick += 1
+            if time_asleep() - asleep > 1:
+                asleep = time_asleep()
+                reassert_until = time.monotonic() + REASSERT_S
             if tick % 8 == 0:
-                # A restarted gamescope comes up with the gain and composite atoms reset.
+                # A restarted gamescope comes up with the gain reset.
                 # Scan /proc only when the known one is gone.
                 pid = compositor if compositor and Path(f"/proc/{compositor}").exists() else gamescope_pid()
                 if pid != compositor:
