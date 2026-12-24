@@ -361,3 +361,8 @@
 		};
 	};
 };
+
+/* Read by odin_wifi_wake. "wake-gpios" would make the PCI core arm it always. */
+&pcie0_port0 {
+	wifi-wake-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+};

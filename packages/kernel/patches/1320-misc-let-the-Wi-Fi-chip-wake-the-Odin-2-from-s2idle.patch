@@ -1,0 +1,184 @@
+From 02a2a14d51eb5b7c8dcffc73438b57b1ea228705 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Thu, 24 Dec 2026 03:20:21 -0600
+Subject: [PATCH] misc: let the Wi-Fi chip wake the AYN Odin 2 from s2idle
+
+With wake-on-WLAN enabled, ath12k leaves the WCN7850 powered with its PCIe
+link off, and the chip asserts WAKE# when a magic packet arrives. Nothing
+listens to that line, so only the power key wakes the system.
+
+Linux 7.4 can handle "wake-gpios" on the root port, but it arms the line
+whether or not wake-on-WLAN is enabled. Armada leaves that property out, so
+the Odin 2 device tree names the line "wifi-wake-gpios" instead.
+
+Request the line as an interrupt and arm it as a wake source while the
+Wi-Fi device may wake the system. The line is TLMM 96, which the PDC
+monitors in the deepest s2idle state. Sleep is unchanged when wake-on-WLAN
+is off.
+
+This can be dropped once the PCI core path is tested on the Odin 2.
+
+Signed-off-by: Josh Mwebi <joshmwebi@gmail.com>
+---
+ drivers/misc/Kconfig          |   7 ++
+ drivers/misc/Makefile         |   1 +
+ drivers/misc/odin_wifi_wake.c | 120 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 128 insertions(+)
+ create mode 100644 drivers/misc/odin_wifi_wake.c
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c40e89c..f9030ea 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -583,6 +583,13 @@ config TC9564_PCI
+ 	  quirk causes the ranges property in the endpoint's devicetree
+ 	  node to be updated dynamically.
+ 
++config ODIN_WIFI_WAKE
++	bool "Wi-Fi wake from sleep on the AYN Odin 2"
++	depends on ARCH_QCOM && PCI && GPIOLIB && PM_SLEEP
++	help
++	  Listen to the PCIe WAKE# line during system sleep so the Wi-Fi chip
++	  can wake the system when wake-on-WLAN is enabled.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 7cc3d61..5424385 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
++obj-$(CONFIG_ODIN_WIFI_WAKE)	+= odin_wifi_wake.o
+diff --git a/drivers/misc/odin_wifi_wake.c b/drivers/misc/odin_wifi_wake.c
+new file mode 100644
+index 0000000..3242918
+--- /dev/null
++++ b/drivers/misc/odin_wifi_wake.c
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * odin_wifi_wake: let the Wi-Fi chip wake the AYN Odin 2 from s2idle.
++ *
++ * With wake-on-WLAN set, ath12k leaves the WCN7850 powered with its PCIe link
++ * off, and the chip pulls the PCIe WAKE# line (TLMM 96, routed to the PDC) low
++ * on a magic packet. The Odin 2 device tree names that line "wifi-wake-gpios"
++ * on the root port, which keeps the PCI core's own "wake-gpios" code off it.
++ *
++ * It is armed only while the Wi-Fi device is allowed to wake the system, so
++ * with wake-on-WLAN off, sleep is exactly as before.
++ */
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pci.h>
++#include <linux/suspend.h>
++
++#define PORT_PATH "/soc@0/pcie@1c00000/pcie@0"
++
++static struct gpio_desc *wake_gpio;
++static int wake_irq;
++static bool armed;
++static uint hits, arms;
++module_param(hits, uint, 0444);
++MODULE_PARM_DESC(hits, "WAKE# assertions seen while armed");
++module_param(arms, uint, 0444);
++MODULE_PARM_DESC(arms, "Sleeps entered with Wi-Fi wake armed");
++
++static irqreturn_t wake_handler(int irq, void *data)
++{
++	hits++;
++	pm_wakeup_hard_event(NULL);
++	return IRQ_HANDLED;
++}
++
++static bool wifi_may_wake(void)
++{
++	struct pci_dev *pdev = pci_get_device(PCI_VENDOR_ID_QCOM, 0x1107, NULL);
++	bool ret = pdev && device_may_wakeup(&pdev->dev);
++
++	pci_dev_put(pdev);
++	return ret;
++}
++
++static int wake_pm_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		if (armed || !wifi_may_wake())
++			break;
++		if (enable_irq_wake(wake_irq)) {
++			pr_warn("odin_wifi_wake: could not arm WAKE#\n");
++			break;
++		}
++		enable_irq(wake_irq);
++		armed = true;
++		arms++;
++		pr_info("odin_wifi_wake: armed, WAKE# is %s\n",
++			gpiod_get_raw_value_cansleep(wake_gpio) ? "high" : "LOW");
++		break;
++	case PM_POST_SUSPEND:
++		if (!armed)
++			break;
++		disable_irq(wake_irq);
++		disable_irq_wake(wake_irq);
++		armed = false;
++		pr_info("odin_wifi_wake: disarmed, %u wake signals so far\n", hits);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block wake_pm_nb = { .notifier_call = wake_pm_event };
++
++static int __init wake_init(void)
++{
++	struct device_node *np = of_find_node_by_path(PORT_PATH);
++	int ret;
++
++	if (!np)
++		return -ENODEV;
++	wake_gpio = fwnode_gpiod_get_index(of_fwnode_handle(np), "wifi-wake", 0, GPIOD_IN, "wifi-wake");
++	of_node_put(np);
++	if (IS_ERR(wake_gpio))
++		return PTR_ERR(wake_gpio);
++
++	wake_irq = gpiod_to_irq(wake_gpio);
++	if (wake_irq < 0) {
++		ret = wake_irq;
++		goto put;
++	}
++	ret = request_irq(wake_irq, wake_handler, IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
++			  "wifi-wake", &wake_irq);
++	if (ret)
++		goto put;
++	ret = register_pm_notifier(&wake_pm_nb);
++	if (ret)
++		goto irq;
++	pr_info("odin_wifi_wake: ready on irq %d\n", wake_irq);
++	return 0;
++irq:
++	free_irq(wake_irq, &wake_irq);
++put:
++	gpiod_put(wake_gpio);
++	return ret;
++}
++
++static void __exit wake_exit(void)
++{
++	unregister_pm_notifier(&wake_pm_nb);
++	free_irq(wake_irq, &wake_irq);
++	gpiod_put(wake_gpio);
++}
++
++late_initcall(wake_init);
++module_exit(wake_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Wake the AYN Odin 2 from sleep over Wi-Fi (PCIe WAKE#)");
+-- 
+2.55.0
+

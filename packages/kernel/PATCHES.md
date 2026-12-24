@@ -1339,3 +1339,7 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1319-drm-msm-dpu-enable-scaler-detail-enhancer.patch`
   source: armada
   upstream: local
+
+- `patches/1320-misc-let-the-Wi-Fi-chip-wake-the-Odin-2-from-s2idle.patch`
+  source: armada
+  upstream: local
