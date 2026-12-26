@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Sat, 26 Dec 2026 01:40:00 -0600
+Subject: [PATCH] tu: keep shrunk copies inside the image
+
+With TU_IMAGE_SHRINK, rectangles round outwards. On small mip levels, and at
+odd edges, that ended past the real image, so copies, blits, resolves, clears
+and render areas could touch memory that belongs to something else. Limit each
+one to the real size of the level.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 43a48a8..7c23008 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2910,12 +2910,16 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
+          shrunk_regions[i] = pBlitImageInfo->pRegions[i];
+          for (unsigned c = 0; c < 2; c++) {
+             if (src_image->shrunk) {
+-               shrunk_regions[i].srcOffsets[c].x = tu_shrink_up(shrunk_regions[i].srcOffsets[c].x);
+-               shrunk_regions[i].srcOffsets[c].y = tu_shrink_up(shrunk_regions[i].srcOffsets[c].y);
++               shrunk_regions[i].srcOffsets[c].x = MIN2(tu_shrink_up(shrunk_regions[i].srcOffsets[c].x),
++                  (int32_t) u_minify(src_image->vk.extent.width, shrunk_regions[i].srcSubresource.mipLevel));
++               shrunk_regions[i].srcOffsets[c].y = MIN2(tu_shrink_up(shrunk_regions[i].srcOffsets[c].y),
++                  (int32_t) u_minify(src_image->vk.extent.height, shrunk_regions[i].srcSubresource.mipLevel));
+             }
+             if (dst_image->shrunk) {
+-               shrunk_regions[i].dstOffsets[c].x = tu_shrink_up(shrunk_regions[i].dstOffsets[c].x);
+-               shrunk_regions[i].dstOffsets[c].y = tu_shrink_up(shrunk_regions[i].dstOffsets[c].y);
++               shrunk_regions[i].dstOffsets[c].x = MIN2(tu_shrink_up(shrunk_regions[i].dstOffsets[c].x),
++                  (int32_t) u_minify(dst_image->vk.extent.width, shrunk_regions[i].dstSubresource.mipLevel));
++               shrunk_regions[i].dstOffsets[c].y = MIN2(tu_shrink_up(shrunk_regions[i].dstOffsets[c].y),
++                  (int32_t) u_minify(dst_image->vk.extent.height, shrunk_regions[i].dstSubresource.mipLevel));
+             }
+          }
+       }
+@@ -3133,8 +3137,10 @@ tu_shrink_buffer_copy(struct tu_cmd_buffer *cmd, struct tu_image *image,
+                       image->vk.format, aspect, to_image ? "in" : "out",
+                       extent.width, extent.height, info->imageSubresource.mipLevel);
+ 
+-   const VkRect2D r = tu_shrink_rect((VkRect2D) {
+-      { info->imageOffset.x, info->imageOffset.y }, { extent.width, extent.height } });
++   const VkRect2D r = tu_shrink_clamp(tu_shrink_rect((VkRect2D) {
++      { info->imageOffset.x, info->imageOffset.y }, { extent.width, extent.height } }),
++      u_minify(image->vk.extent.width, info->imageSubresource.mipLevel),
++      u_minify(image->vk.extent.height, info->imageSubresource.mipLevel));
+ 
+    if (to_image) {
+       ops->setup(cmd, cs, buf_format, format, aspect, R3D_COPY, false,
+@@ -3827,8 +3833,15 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
+       for (uint32_t i = 0; i < pCopyImageInfo->regionCount; ++i) {
+          shrunk_regions[i] = pCopyImageInfo->pRegions[i];
+          VkExtent3D extent = shrunk_regions[i].extent;
+-         tu_shrink_box(&shrunk_regions[i].dstOffset, &extent);
+-         tu_shrink_box(&shrunk_regions[i].srcOffset, &shrunk_regions[i].extent);
++         tu_shrink_box(&shrunk_regions[i].dstOffset, &extent,
++                       u_minify(dst_image->vk.extent.width, shrunk_regions[i].dstSubresource.mipLevel),
++                       u_minify(dst_image->vk.extent.height, shrunk_regions[i].dstSubresource.mipLevel));
++         tu_shrink_box(&shrunk_regions[i].srcOffset, &shrunk_regions[i].extent,
++                       u_minify(src_image->vk.extent.width, shrunk_regions[i].srcSubresource.mipLevel),
++                       u_minify(src_image->vk.extent.height, shrunk_regions[i].srcSubresource.mipLevel));
++         /* The two ends round on their own; copy only what both have. */
++         shrunk_regions[i].extent.width = MIN2(shrunk_regions[i].extent.width, extent.width);
++         shrunk_regions[i].extent.height = MIN2(shrunk_regions[i].extent.height, extent.height);
+       }
+       shrunk_info.pRegions = shrunk_regions;
+       pCopyImageInfo = &shrunk_info;
+@@ -4309,10 +4322,38 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
+       const VkImageResolve2 *info = &shrunk_region;
+       if (src_image->shrunk != dst_image->shrunk)
+          tu_shrink_log_once("RESOLVE between sizes\n");
+-      if (src_image->shrunk) {
++      if (src_image->shrunk && dst_image->shrunk) {
+          VkExtent3D extent = shrunk_region.extent;
+-         tu_shrink_box(&shrunk_region.dstOffset, &extent);
+-         tu_shrink_box(&shrunk_region.srcOffset, &shrunk_region.extent);
++         tu_shrink_box(&shrunk_region.dstOffset, &extent,
++                       u_minify(dst_image->vk.extent.width, shrunk_region.dstSubresource.mipLevel),
++                       u_minify(dst_image->vk.extent.height, shrunk_region.dstSubresource.mipLevel));
++         tu_shrink_box(&shrunk_region.srcOffset, &shrunk_region.extent,
++                       u_minify(src_image->vk.extent.width, shrunk_region.srcSubresource.mipLevel),
++                       u_minify(src_image->vk.extent.height, shrunk_region.srcSubresource.mipLevel));
++         /* The two ends round on their own; copy only what both have. */
++         shrunk_region.extent.width = MIN2(shrunk_region.extent.width, extent.width);
++         shrunk_region.extent.height = MIN2(shrunk_region.extent.height, extent.height);
++      } else if (dst_image->shrunk) {
++         /* Not scaled, but it must not write past the smaller image. */
++         const uint32_t mip = shrunk_region.dstSubresource.mipLevel;
++         const VkRect2D fit = tu_shrink_clamp(
++            (VkRect2D) { { shrunk_region.dstOffset.x, shrunk_region.dstOffset.y },
++                         { shrunk_region.extent.width, shrunk_region.extent.height } },
++            u_minify(dst_image->vk.extent.width, mip), u_minify(dst_image->vk.extent.height, mip));
++         shrunk_region.dstOffset.x = fit.offset.x;
++         shrunk_region.dstOffset.y = fit.offset.y;
++         shrunk_region.extent.width = fit.extent.width;
++         shrunk_region.extent.height = fit.extent.height;
++      } else if (src_image->shrunk) {
++         const uint32_t mip = shrunk_region.srcSubresource.mipLevel;
++         const VkRect2D fit = tu_shrink_clamp(
++            (VkRect2D) { { shrunk_region.srcOffset.x, shrunk_region.srcOffset.y },
++                         { shrunk_region.extent.width, shrunk_region.extent.height } },
++            u_minify(src_image->vk.extent.width, mip), u_minify(src_image->vk.extent.height, mip));
++         shrunk_region.srcOffset.x = fit.offset.x;
++         shrunk_region.srcOffset.y = fit.offset.y;
++         shrunk_region.extent.width = fit.extent.width;
++         shrunk_region.extent.height = fit.extent.height;
+       }
+       uint32_t layers = MAX2(info->extent.depth,
+                              vk_image_subresource_layer_count(&dst_image->vk,
+@@ -5499,7 +5540,8 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
+    if (cmd->state.shrink) {
+       for (uint32_t i = 0; i < rectCount; i++) {
+          shrunk_rects[i] = pRects[i];
+-         shrunk_rects[i].rect = tu_shrink_rect(pRects[i].rect);
++         shrunk_rects[i].rect = tu_shrink_clamp(tu_shrink_rect(pRects[i].rect),
++            cmd->state.shrink_max.width, cmd->state.shrink_max.height);
+       }
+       pRects = shrunk_rects;
+    }
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 644e1af..9410489 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7327,10 +7327,13 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    VkRenderingInfo shrunk_info;
+    if (tu_shrink_enabled()) {
+       unsigned small = 0, full = 0;
++      VkExtent2D max = { UINT32_MAX, UINT32_MAX };
+       auto count = [&](const VkRenderingAttachmentInfo *att) {
+          if (!att || !att->imageView)
+             return;
+          VK_FROM_HANDLE(tu_image_view, view, att->imageView);
++         max.width = MIN2(max.width, view->vk.extent.width);
++         max.height = MIN2(max.height, view->vk.extent.height);
+          if (view->image->shrunk)
+             small++;
+          else
+@@ -7356,7 +7359,9 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       }
+       if (small) {
+          shrunk_info = *pRenderingInfo;
+-         shrunk_info.renderArea = tu_shrink_rect(pRenderingInfo->renderArea);
++         cmd->state.shrink_max = max;
++         shrunk_info.renderArea = tu_shrink_clamp(tu_shrink_rect(pRenderingInfo->renderArea),
++                                                  max.width, max.height);
+          pRenderingInfo = &shrunk_info;
+       }
+       if (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index fde6151..4af1bac 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -633,6 +633,7 @@ struct tu_cmd_state
+    bool pipeline_writes_shading_rate;
+    bool pipeline_reads_shading_rate;
+    bool shrink; /* the bound attachments are 2/3 size */
++   VkExtent2D shrink_max; /* their real size, the smallest of them */
+    bool pipeline_force_vrs;
+    bool pipeline_accesses_smask;
+ 
+diff --git a/src/freedreno/vulkan/tu_shrink.h b/src/freedreno/vulkan/tu_shrink.h
+index 7d755d3..8b1e8ea 100644
+--- a/src/freedreno/vulkan/tu_shrink.h
++++ b/src/freedreno/vulkan/tu_shrink.h
+@@ -6,6 +6,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "vulkan/vulkan_core.h"
++#include "util/macros.h"
++#include "util/u_math.h"
+ 
+ struct tu_shrink_config {
+    uint32_t num, den; /* small height / full height */
+@@ -138,11 +140,28 @@ tu_shrink_rect(VkRect2D r)
+    return o;
+ }
+ 
++/* Rounding outwards can end past the edge of a small mip level: 1080 >> 7 is 8,
++ * which becomes 6, but 720 >> 7 is 5. Keep the rectangle inside the real size.
++ */
++static inline VkRect2D
++tu_shrink_clamp(VkRect2D r, uint32_t width, uint32_t height)
++{
++   const int32_t w = width, h = height;
++   const int32_t x1 = CLAMP(r.offset.x + (int32_t) r.extent.width, 0, w);
++   const int32_t y1 = CLAMP(r.offset.y + (int32_t) r.extent.height, 0, h);
++   r.offset.x = CLAMP(r.offset.x, 0, w - 1);
++   r.offset.y = CLAMP(r.offset.y, 0, h - 1);
++   r.extent.width = MAX2(x1 - r.offset.x, 0);
++   r.extent.height = MAX2(y1 - r.offset.y, 0);
++   return r;
++}
++
+ static inline void
+-tu_shrink_box(VkOffset3D *offset, VkExtent3D *extent)
++tu_shrink_box(VkOffset3D *offset, VkExtent3D *extent, uint32_t width, uint32_t height)
+ {
+    VkRect2D r = tu_shrink_rect((VkRect2D) { { offset->x, offset->y },
+                                             { extent->width, extent->height } });
++   r = tu_shrink_clamp(r, width, height);
+    offset->x = r.offset.x;
+    offset->y = r.offset.y;
+    extent->width = r.extent.width;

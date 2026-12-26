@@ -126,3 +126,9 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0044-tu-share-compiled-shaders-between-shrink-sizes.patch`
   source: armada
   affects: all GPUs (Turnip); `TU_IMAGE_SHRINK` no longer has a shader cache of its own per size, so Steam's prepared shaders are used
+- `patches/0045-tu-keep-shrunk-copies-inside-the-image.patch`
+  source: armada
+  affects: all GPUs (Turnip) with `TU_IMAGE_SHRINK`; copies, blits, resolves, clears and render areas no longer reach past small mip levels
+- `patches/0046-tu-notice-a-gpu-held-back-by-heat.patch`
+  source: armada
+  affects: a7xx gen2 and newer (Turnip) with `TU_FORCE_VRS=auto`; shading and the saved frame cost follow the clock a hot GPU really gets
