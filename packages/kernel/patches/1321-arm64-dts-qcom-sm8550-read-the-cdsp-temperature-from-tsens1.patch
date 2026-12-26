@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Sat, 26 Dec 2026 01:35:00 -0600
+Subject: [PATCH] arm64: dts: qcom: sm8550: read the cdsp temperature from tsens1
+
+The cdsp zones use tsens2 channels 4 to 7, which are GPU sensors and are
+also used by gpuss-3 to gpuss-6. A sensor can only back one zone, so those
+four GPU zones never registered and could not slow the GPU down. Qualcomm's
+kalama-thermal.dtsi puts the cdsp on tsens1 channels 4 to 7.
+---
+--- a/arch/arm64/boot/dts/qcom/sm8550.dtsi	2026-12-26 01:25:39.384015203 -0600
++++ b/arch/arm64/boot/dts/qcom/sm8550.dtsi	2026-12-26 01:25:39.409016534 -0600
+@@ -6564,7 +6564,7 @@
+ 		cdsp0-thermal {
+ 			polling-delay-passive = <10>;
+ 
+-			thermal-sensors = <&tsens2 4>;
++			thermal-sensors = <&tsens1 4>;
+ 
+ 			trips {
+ 				thermal-engine-config {
+@@ -6596,7 +6596,7 @@
+ 		cdsp1-thermal {
+ 			polling-delay-passive = <10>;
+ 
+-			thermal-sensors = <&tsens2 5>;
++			thermal-sensors = <&tsens1 5>;
+ 
+ 			trips {
+ 				thermal-engine-config {
+@@ -6628,7 +6628,7 @@
+ 		cdsp2-thermal {
+ 			polling-delay-passive = <10>;
+ 
+-			thermal-sensors = <&tsens2 6>;
++			thermal-sensors = <&tsens1 6>;
+ 
+ 			trips {
+ 				thermal-engine-config {
+@@ -6660,7 +6660,7 @@
+ 		cdsp3-thermal {
+ 			polling-delay-passive = <10>;
+ 
+-			thermal-sensors = <&tsens2 7>;
++			thermal-sensors = <&tsens1 7>;
+ 
+ 			trips {
+ 				thermal-engine-config {

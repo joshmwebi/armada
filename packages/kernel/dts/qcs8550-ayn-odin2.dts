@@ -361,3 +361,47 @@
 		};
 	};
 };
+
+/*
+ * sm8550.dtsi slows the GPU from 85 C. Qualcomm's own SM8550 thermal file and
+ * mainline SM8650 use 95 C. Critical stays at 110 C.
+ */
+&gpu0_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu1_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu2_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu3_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu4_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu5_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu6_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
+
+&gpu7_alert0 {
+	temperature = <95000>;
+	hysteresis = <5000>;
+};
