@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Sat, 26 Dec 2026 01:40:00 -0600
+Subject: [PATCH] tu: notice a GPU held back by heat
+
+TU_FORCE_VRS=auto trusted the real clock only above 90% load and 55% of the top
+clock, so a hot GPU missing its frame time could look fast enough. The kernel
+asks for the top clock above 50% load, so use the real clock from 65% load.
+Also wait half a second after a failed counter read, not one frame.
+---
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index e5a8dce..46dc646 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -125,6 +125,10 @@ tu_vrs_auto_frame(struct tu_device *device)
+    if (t - t0 < 500000000ull)
+       return;
+ 
++   /* On failure wait for the next half second too, not for the next frame. */
++   const uint64_t wall = t - t0;
++   t0 = t;
++
+    char path[64], buf[2048];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", device->fd);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+@@ -141,20 +145,23 @@ tu_vrs_auto_frame(struct tu_device *device)
+    };
+    const uint64_t ns = field("drm-engine-gpu:"), cycles = field("drm-cycles-gpu:"),
+                   maxfreq = field("drm-maxfreq-gpu:");
+-   const uint64_t wall = t - t0, dns = ns - ns0, dc = cycles - cycles0;
++   const uint64_t dns = ns - ns0, dc = cycles - cycles0;
+    const unsigned n = frames;
+-   const bool valid = t0 && wall < 1500000000ull && n >= 8 && maxfreq &&
++   const bool valid = ns0 && wall < 1500000000ull && n >= 8 && maxfreq &&
+       /* the counters sometimes jump */
+       ns > ns0 && cycles > cycles0 && dns < wall * 1.2 && dc < maxfreq / 1e9 * wall * 1.2;
+-   t0 = t; ns0 = ns; cycles0 = cycles; frames = 0;
++   ns0 = ns; cycles0 = cycles; frames = 0;
+    if (!valid) {
+       over = under = 0;
+       return;
+    }
+ 
+-   /* Flat out, the clock it really gets counts (heat can hold it down). */
++   /* The kernel asks for the top clock above 50% load, so a GPU that is busier
++    * than that and still runs slower is held down by heat. Then the clock it
++    * really gets counts, or the frames look cheaper than they are.
++    */
+    double freq = maxfreq;
+-   if (dns > wall * 0.9 && (double) dc / dns * 1e9 > maxfreq * 0.55)
++   if (dns > wall * 0.65 && (double) dc / dns * 1e9 > maxfreq * 0.25)
+       freq = MIN2((double) dc / dns * 1e9, (double) maxfreq);
+    const float ms = dc / freq / n * 1000.0;
+    const unsigned level = tu_vrs_auto_level.load();
