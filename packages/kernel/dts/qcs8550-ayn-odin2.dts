@@ -26,6 +26,21 @@
 		status = "okay";
 	};
 
+	/*
+	 * Keeps the log of a kernel panic across the restart that follows. The last
+	 * 2 MiB below 4 GiB are ordinary RAM, cut off from the rest by the hypervisor
+	 * and LLCC regions; sm8550-sony-xperia-yodo keeps its log nearby.
+	 */
+	reserved-memory {
+		ramoops@ffe00000 {
+			compatible = "ramoops";
+			reg = <0x0 0xffe00000 0x0 0x200000>;
+			console-size = <0x80000>;
+			record-size = <0x20000>;
+			ecc-size = <16>;
+		};
+	};
+
 	hdmi-out {
 		compatible = "hdmi-connector";
 		type = "d";
