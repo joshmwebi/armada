@@ -1,6 +1,7 @@
 import copy
 import importlib.machinery
 import importlib.util
+import re
 import sys
 import tempfile
 import threading
@@ -33,7 +34,11 @@ class FanProfilesTest(unittest.TestCase):
         self.addCleanup(self.work.cleanup)
         self.user = Path(self.work.name) / "power.conf"
         self.factory = Path(self.work.name) / "factory.conf"
-        self.factory.write_text((ROOT / "system_files/usr/share/armada/power-profiles.conf").read_text())
+        # These tests edit "moderate" and expect the profiles to use the stock curves.
+        factory = (ROOT / "system_files/usr/share/armada/power-profiles.conf").read_text()
+        for name, curve in (("eco", "relaxed"), ("balanced", "moderate"), ("performance", "aggressive")):
+            factory = re.sub(rf"(\[profile\.{name}\][^\[]*?fan_curve=)\w+", rf"\g<1>{curve}", factory)
+        self.factory.write_text(factory)
         self.writes = []
         for module in (fan_curves, power):
             self.enterContext(patch.object(module, "POWER_CONFIG", self.user))
@@ -67,6 +72,8 @@ class FanProfilesTest(unittest.TestCase):
         daemon.connection = None
         daemon.suspended = False
         daemon.perf_tick = lambda: None
+        daemon.gpu = None
+        daemon.throttle_pwm = 0
         return daemon
 
     def test_plugin_capability_and_daemon_discovery_share_the_same_pwm_control(self):
@@ -290,6 +297,46 @@ class FanProfilesTest(unittest.TestCase):
         daemon.smoothed_temp = 70
         daemon.sync_fan_settings()
         self.assertEqual(daemon.smoothed_temp, 70)
+
+    def test_temperature_keeps_fractions(self):
+        daemon = self.daemon()
+        daemon.temp_paths = []
+        for index, value in enumerate((94900, 94900, 94900, 40000)):
+            path = Path(self.work.name) / f"temp{index}"
+            path.write_text(str(value))
+            daemon.temp_paths.append(path)
+        self.assertAlmostEqual(daemon.read_temp(), 94.9)
+        daemon.profile_config["balanced"]["fan_curve"] = "silent"
+        daemon.fan_config["pwm_quantum"] = 1
+        self.assertGreater(daemon.target_pwm(94.9), daemon.target_pwm(94))
+
+    def test_fan_rises_only_while_heat_limits_the_gpu(self):
+        daemon = self.daemon()
+        daemon.gpu_level, daemon.env, daemon.throttle_pwm = "auto", {}, 0
+        daemon.gpu = Path(self.work.name) / "gpu"
+        daemon.gpu.mkdir()
+        (daemon.gpu / "available_frequencies").write_text("550000000 615000000 680000000")
+        limit = daemon.gpu / "max_freq"
+        limit.write_text("680000000")
+        self.assertFalse(daemon.gpu_throttled())
+        self.assertEqual(daemon.throttle_floor(100), 100)
+        limit.write_text("615000000")
+        self.assertTrue(daemon.gpu_throttled())
+        for _ in range(30):
+            boosted = daemon.throttle_floor(100)
+        self.assertEqual(boosted, 148)
+        limit.write_text("680000000")
+        self.assertEqual(daemon.throttle_floor(100), 147)
+        for _ in range(60):
+            daemon.throttle_floor(100)
+        self.assertEqual(daemon.throttle_floor(100), 100)
+        # A profile that asks for a lower clock is not heat.
+        daemon.profile_config["balanced"]["gpu_max"] = 0.91
+        limit.write_text("615000000")
+        self.assertFalse(daemon.gpu_throttled())
+        daemon.fan_config["throttle_boost"] = 0
+        limit.write_text("220000000")
+        self.assertEqual(daemon.throttle_floor(100), 100)
 
     def test_quantization_hardware_limits_and_legacy_inline_curve(self):
         fan_curves.save_all({"moderate": self.curve(min_pwm=70)})
