@@ -58,6 +58,15 @@ assert_eq "transform shell options" "$-" "$before"
 (( ${#cmdline} <= ARMADA_CMDLINE_MAX )) ||
     fail "transform: ${#cmdline}B exceeds ${ARMADA_CMDLINE_MAX}B"
 
+# Every shipped kernel argument, with the lengths a real install adds. Going over
+# does not brick anything, but every device then rolls the update back.
+UUID=00000000-0000-0000-0000-000000000000
+shipped="$(sed 's/#.*//' "$ROOT"/system_files/usr/lib/bootc/kargs.d/*.toml |
+    sed -n '/^kargs/,/]/p' | grep -o '"[^"]*"' | tr -d '"' | tr '\n' ' ')"
+shipped="$(armada_bootimg_cmdline "root=UUID=$UUID rw boot=UUID=$UUID $shipped rootflags=subvol=root,discard=async ostree=/ostree/boot.0/default/$(printf '0%.0s' {1..64})/0")"
+(( ${#shipped} <= ARMADA_CMDLINE_MAX )) ||
+    fail "shipped kernel arguments: ${#shipped}B exceeds ${ARMADA_CMDLINE_MAX}B"
+
 # --- armada-bootimg-update: spare cleanup + DTB list resolution --------------
 
 # Neutralize the two things a test cannot provide: a mounted ESP and a
