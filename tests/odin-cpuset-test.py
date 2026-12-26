@@ -52,6 +52,35 @@ class Policy(unittest.TestCase):
         game._apply_cpuset({}, known, menu_open=True)
         self.assertEqual(known, {20, 21})
 
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux only")
+    def test_threads_born_during_a_game_leave_the_slow_cores_after_it(self):
+        spec = importlib.util.spec_from_file_location("odin_game", ODIN / "odin-game.py")
+        game = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(game)
+        steam, usual = {2, 3, 4, 5, 6}, {}
+        procs = [proc(10, 1, "steam"), proc(11, 10, "steamwebhelper"),
+                 proc(20, 10, "reaper", "reaper SteamLaunch AppId=1 -- x")]
+        masks = {10: set(steam), 11: set(steam), 20: set(range(8))}
+        game._snapshot_procs = lambda: procs
+        game.CPUSET_STATE = Path("/dev/null")
+        saved_calls = (game.os.sched_getaffinity, game.os.sched_setaffinity)
+        self.addCleanup(lambda: [setattr(game.os, n, f) for n, f in
+                                 zip(("sched_getaffinity", "sched_setaffinity"), saved_calls)])
+        game.os.sched_getaffinity = lambda tid: masks[tid]
+        game.os.sched_setaffinity = lambda tid, cores: masks.__setitem__(tid, set(cores))
+        saved, known = {}, set()
+        game._apply_cpuset(saved, known)
+        self.assertEqual(masks[11], set(c.SLOW_CORES))
+        # A new thread of a known process, and a whole new helper: both inherit the slow cores.
+        procs[1].tids = (11, 111)
+        procs.append(proc(13, 10, "steamwebhelper"))
+        masks[111], masks[13] = set(c.SLOW_CORES), set(c.SLOW_CORES)
+        game._apply_cpuset(saved, known)
+        game._apply_cpuset(saved, known, menu_open=True)
+        for tid in (10, 11, 111, 13):
+            self.assertEqual(set(saved[tid]), steam)
+        self.assertEqual(set(saved[20]), set(range(8)))
+
 
 if __name__ == "__main__":
     unittest.main()

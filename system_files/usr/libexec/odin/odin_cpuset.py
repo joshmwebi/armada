@@ -62,6 +62,7 @@ __all__ = [
     "build_slice_commands",
     "expand_to_tid_affinity",
     "diff_affinity",
+    "mask_to_restore",
 ]
 
 # --- CPU topology -----------------------------------------------------------
@@ -357,6 +358,18 @@ def expand_to_tid_affinity(
         for tid in p.tids:
             result[tid] = cores
     return result
+
+
+def mask_to_restore(current, pid, saved, normal):
+    """The mask a newly seen Steam thread should get back when the game closes.
+
+    Threads that Steam starts during a game inherit the policy's own mask. Saving
+    that as "the original" left them on the slow cores after the game. Use the mask
+    of their process from before the game, or else Steam's usual one (``normal``).
+    """
+    if frozenset(current) not in (SLOW_CORES, FAST_CORES):
+        return sorted(current)
+    return sorted(saved.get(pid) or normal or current)
 
 
 def diff_affinity(
