@@ -1,0 +1,12 @@
+# Keep the kernel log of a panic or lockup in RAM across the warm reboot that follows.
+# systemd-pstore then moves it to /var/lib/systemd/pstore.
+match-architectures = ["aarch64"]
+
+kargs = [
+    "reserve_mem=2M:4096:oops",
+    "ramoops.mem_name=oops",
+    "ramoops.record_size=0x20000",
+    "ramoops.console_size=0x80000",
+    "ramoops.ecc=1",
+    "reboot=panic_warm",
+]
