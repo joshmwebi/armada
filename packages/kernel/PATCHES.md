@@ -1343,3 +1343,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1320-misc-let-the-Wi-Fi-chip-wake-the-Odin-2-from-s2idle.patch`
   source: armada
   upstream: local
+
+- `patches/1321-arm64-dts-qcom-sm8550-read-the-cdsp-temperature-from-tsens1.patch`
+  source: armada
+  upstream: local
+  notes: Sensor numbers from Qualcomm's kalama-thermal.dtsi. The cdsp zones claimed four GPU sensors, so gpuss-3 to 6 never registered.
