@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 ODIN = Path(__file__).resolve().parents[1] / "system_files/usr/libexec/odin"
 sys.path.insert(0, str(ODIN))
@@ -80,6 +81,38 @@ class Policy(unittest.TestCase):
         for tid in (10, 11, 111, 13):
             self.assertEqual(set(saved[tid]), steam)
         self.assertEqual(set(saved[20]), set(range(8)))
+        # Steam already stuck from an earlier game: heal it.
+        for tid in masks:
+            masks[tid] = set(c.SLOW_CORES)
+        saved, known = {}, set()
+        game._apply_cpuset(saved, known)
+        for tid in (10, 11, 111, 13):
+            self.assertEqual(set(saved[tid]), set(range(8)))
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux only")
+    def test_stopping_the_service_after_a_game_leaves_steam_alone(self):
+        spec = importlib.util.spec_from_file_location("odin_game", ODIN / "odin-game.py")
+        game = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(game)
+        steam_procs, moves, opened = [proc(10, 1, "steam")], [], iter([True, False])
+
+        def game_open():
+            try:
+                return next(opened)
+            except StopIteration:
+                raise SystemExit
+        for name in ("scheduler", "workers", "_lock_slices", "restore"):
+            setattr(game, name, lambda *a: None)
+        for name in ("FocusWatch", "XaliaStop"):
+            setattr(game, name, mock.MagicMock())
+        game.SCAN_SECONDS = 0
+        game.game_open = game_open
+        game.open = mock.mock_open()
+        game._apply_cpuset = lambda *a: steam_procs
+        game._move_steam = lambda procs, menu: moves.append(len(procs))
+        with self.assertRaises(SystemExit):
+            game.main()
+        self.assertEqual(moves, [1, 0])
 
 
 if __name__ == "__main__":

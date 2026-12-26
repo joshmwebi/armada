@@ -367,9 +367,14 @@ def mask_to_restore(current, pid, saved, normal):
     that as "the original" left them on the slow cores after the game. Use the mask
     of their process from before the game, or else Steam's usual one (``normal``).
     """
-    if frozenset(current) not in (SLOW_CORES, FAST_CORES):
+    current = frozenset(current)
+    if current != SLOW_CORES and (current != FAST_CORES or not normal):
         return sorted(current)
-    return sorted(saved.get(pid) or normal or current)
+    # Slow cores are never Steam's own choice: they are left over from a game.
+    for mask in (saved.get(pid), normal):
+        if mask and frozenset(mask) != SLOW_CORES:
+            return sorted(mask)
+    return sorted(SLOW_CORES | FAST_CORES)
 
 
 def diff_affinity(

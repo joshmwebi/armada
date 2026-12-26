@@ -251,7 +251,7 @@ def _apply_cpuset(saved_tids, known_game_pids, menu_open=False):
             current[tid] = cur
             if tid not in saved_tids:
                 saved_tids[tid] = (odin_cpuset.mask_to_restore(cur, steam_pid[tid], saved_tids, normal)
-                                   if tid in steam_pid and normal else sorted(cur))
+                                   if tid in steam_pid else sorted(cur))
         except OSError:
             pass
     for tid, cores in odin_cpuset.diff_affinity(current, desired_tids).items():
@@ -333,6 +333,7 @@ def main():
                 focus.stop()
                 _move_steam(procs, False)
                 restore(saved_tids)
+                procs = []  # stopping the service now must not move Steam again
                 print("Game closed: stock settings + OS cores restored")
             deadline = time.monotonic() + SCAN_SECONDS
             while (left := deadline - time.monotonic()) > 0:
