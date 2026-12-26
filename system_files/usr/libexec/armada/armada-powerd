@@ -327,6 +327,7 @@ class ArmadaPower:
         self.smoothed_temp = 0.0
         self.fan_control_signature = None
         self.last_pwm = 0
+        self.throttle_pwm = 0
         self.suspended = False
         self.suspend_save = {}
         self.connection = None
@@ -485,6 +486,9 @@ class ArmadaPower:
             "fan_low_pwm": fan_low_pwm,
             "fan_safe_pwm": fan_safe_pwm,
         }
+        fan_config["throttle_boost"] = clamp(
+            parser.getint("fan", "throttle_boost", fallback=0), 0, fan_config["max_pwm"]
+        )
         system_config = {
             "irq_cores": parser.get("system", "irq_cores", fallback="auto").strip(),
             "governor_tunables": parse_governor_tunables(parser),
@@ -930,7 +934,7 @@ class ArmadaPower:
         for path in self.temp_paths:
             value = read_text(path)
             if value.isdigit():
-                values.append(int(value) // 1000)
+                values.append(int(value) / 1000)
         return values
 
     def read_temp(self):
@@ -938,7 +942,7 @@ class ArmadaPower:
         if not values:
             return 0
         values = values[:3]
-        return sum(values) // len(values)
+        return sum(values) / len(values)
 
     def read_temp_max(self):
         values = self.read_temps()
@@ -987,6 +991,31 @@ class ArmadaPower:
         floor = self.fan_config["charging_pwm"]
         return max(target, floor) if floor and external_power_online() else target
 
+    def gpu_throttled(self):
+        # Heat lowers what max_freq reads back, below both the profile's limit and
+        # the clock the user picked.
+        if not self.gpu:
+            return False
+        freqs = self.gpu_freqs()
+        limit = read_text(self.gpu / "max_freq")
+        if not freqs or not limit.isdigit():
+            return False
+        if self.gpu_level == "manual":
+            wanted = self.gpu_manual_effective(freqs)
+        else:
+            wanted = self.gpu_max_target(self.profile_settings(), freqs)
+        return int(limit) < self.choose_at_most(freqs, wanted)
+
+    def throttle_floor(self, target):
+        # A quiet curve can settle where the GPU is held back by heat. Add air slowly
+        # while that lasts and take it away more slowly, so the fan doesn't hunt.
+        limit = self.fan_config.get("throttle_boost", 0)
+        if limit and self.gpu_throttled():
+            self.throttle_pwm = min(limit, self.throttle_pwm + 4)
+        else:
+            self.throttle_pwm = max(0, self.throttle_pwm - 1)
+        return target + int(self.throttle_pwm)
+
     def fan_tick(self):
         self.perf_tick()
         try:
@@ -1007,7 +1036,7 @@ class ArmadaPower:
                 if temp:
                     weight = settings["smoothing"]
                     self.smoothed_temp = temp if not self.smoothed_temp else (self.smoothed_temp * weight + temp * (1.0 - weight))
-                    target = self.target_pwm(int(self.smoothed_temp))
+                    target = self.throttle_floor(self.target_pwm(self.smoothed_temp))
                 else:
                     target = FAN_SAFE_PWM
                 target = clamp(self.charging_floor(target), settings["min_pwm"], settings["max_pwm"])
@@ -1078,7 +1107,7 @@ class ArmadaPower:
         if prop == "FanRpm":
             return GLib.Variant("u", self.fan_rpm_value())
         if prop == "Temperature":
-            return GLib.Variant("u", self.read_temp())
+            return GLib.Variant("u", round(self.read_temp()))
         raise KeyError(prop)
 
     def select_profile(self, profile):
