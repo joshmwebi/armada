@@ -241,13 +241,17 @@ def _apply_cpuset(saved_tids, known_game_pids, menu_open=False):
     desired_pids = odin_cpuset.classify_processes(
         procs, overlay_open=menu_open, known_game_pids=known_game_pids)
     desired_tids = odin_cpuset.expand_to_tid_affinity(desired_pids, procs)
+    steam_pid = {tid: p.pid for p in procs if p.comm in odin_cpuset.STEAM_COMMS for tid in p.tids}
+    # Steam's main process is seen on the first scan, before anything is moved.
+    normal = next((saved_tids[p.pid] for p in procs if p.comm == "steam" and p.pid in saved_tids), None)
     current = {}
     for tid in desired_tids:
         try:
             cur = frozenset(os.sched_getaffinity(tid))
             current[tid] = cur
             if tid not in saved_tids:
-                saved_tids[tid] = sorted(cur)
+                saved_tids[tid] = (odin_cpuset.mask_to_restore(cur, steam_pid[tid], saved_tids, normal)
+                                   if tid in steam_pid and normal else sorted(cur))
         except OSError:
             pass
     for tid, cores in odin_cpuset.diff_affinity(current, desired_tids).items():
@@ -323,6 +327,8 @@ def main():
             elif awake is not None:
                 awake.close()
                 awake = None
+                # Once more, for threads Steam started since the last scan.
+                procs = _apply_cpuset(saved_tids, known_game_pids)
                 known_game_pids.clear()
                 focus.stop()
                 _move_steam(procs, False)
