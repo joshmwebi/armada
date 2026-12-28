@@ -403,6 +403,7 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1319-drm-msm-dpu-enable-scaler-detail-enhancer.patch
 1320-misc-let-the-Wi-Fi-chip-wake-the-Odin-2-from-s2idle.patch
 1321-arm64-dts-qcom-sm8550-read-the-cdsp-temperature-from-tsens1.patch
+1322-firmware-qcom_scm-find-the-Gunyah-watchdog-on-sm8550.patch
 
 # ============== Build host tools ==============
 0000-tools-linux-types.h-Add-128-bit-integer-types-for-arm64-UAPI-structures.patch

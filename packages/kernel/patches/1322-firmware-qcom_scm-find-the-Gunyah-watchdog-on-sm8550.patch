@@ -1,0 +1,40 @@
+From: Josh <josh@local>
+Subject: [PATCH] firmware: qcom_scm: find the Gunyah watchdog on SM8550
+
+SM8550 firmware runs an older Gunyah that has the watchdog calls but answers
+the hypervisor ID question with the older ID, so the watchdog was never
+registered and a frozen Odin 2 stayed dead until the power button was held.
+gunyah_wdt checks that the calls exist before it uses them.
+
+Tested on an AYN Odin 2 (Dec 28 2026): 20 s after the last ping the device
+restarts, also from a panic whose own warm restart hangs.
+
+---
+ drivers/firmware/qcom/qcom_scm.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 111111111111..222222222222 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2495,6 +2495,10 @@
+ 	static const uuid_t gunyah_uuid = UUID_INIT(0xc1d58fcd, 0xa453, 0x5fdb,
+ 						    0x92, 0x65, 0xce, 0x36,
+ 						    0x67, 0x3d, 0x5f, 0x14);
++	/* Older Gunyah: 19bd54bd-0b37-571b-946f-609b54539de6, words swapped */
++	static const uuid_t gunyah_old_uuid = UUID_INIT(0xbd54bd19, 0x1b57, 0x370b,
++							0x9b, 0x60, 0x6f, 0x94,
++							0xe6, 0x9d, 0x53, 0x54);
+ 	static const char * const of_wdt_compatible[] = {
+ 		"qcom,kpss-wdt",
+ 		"arm,sbsa-gwdt",
+@@ -2502,7 +2506,8 @@
+ 
+ 	/* Bail out if we are not running under Gunyah */
+ 	if (!IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY) ||
+-	    !arm_smccc_hypervisor_has_uuid(&gunyah_uuid))
++	    (!arm_smccc_hypervisor_has_uuid(&gunyah_uuid) &&
++	     !arm_smccc_hypervisor_has_uuid(&gunyah_old_uuid)))
+ 		return;
+ 
+ 	/*
