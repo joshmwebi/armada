@@ -1,7 +1,0 @@
-# Restart warm after a panic, so the kernel log in RAM survives (ramoops node in
-# qcs8550-ayn-odin2.dts). systemd-pstore then moves it to /var/lib/systemd/pstore.
-# Everything else is in the device tree: the boot image allows 512 bytes of
-# command line and Armada's own arguments use most of it.
-match-architectures = ["aarch64"]
-
-kargs = ["reboot=panic_warm"]
