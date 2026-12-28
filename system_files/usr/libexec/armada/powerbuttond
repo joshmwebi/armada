@@ -14,8 +14,22 @@ LID_CLOSE_MARKER="${ARMADA_LID_CLOSE_MARKER:-${USER_RUNTIME_DIR}/armada-powerbut
 log() { logger -t armada-powerbuttond -- "$*"; }
 source /usr/lib/armada/input-lib 2>/dev/null || true
 
+# Prints who blocks sleep, if anyone does.
+sleep_blocker() {
+    timeout 2 busctl --json=short call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager ListInhibitors 2>/dev/null |
+        jq -r 'first(.data[0][] | select(.[3] == "block" and (.[0] | split(":") | index("sleep")))) | "\(.[1]): \(.[2])"' 2>/dev/null
+}
+
 steam_uri() {
+    local blocker
     [[ -x "$STEAM_BIN" ]] || return 0
+    # Steam blanks the screen before it asks to sleep. When that is refused, the
+    # screen stays black and Steam ignores the button from then on.
+    if [[ "$1" == shortpowerpress ]] && blocker="$(sleep_blocker)" && [[ -n "$blocker" ]]; then
+        log "not sent to Steam, sleep is blocked by $blocker"
+        return 0
+    fi
     LD_LIBRARY_PATH="$STEAM_DIR" "$STEAM_BIN" -ifrunning "steam://$1" >/dev/null 2>&1 || true
 }
 

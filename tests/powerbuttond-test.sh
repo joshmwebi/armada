@@ -89,6 +89,30 @@ daemon_pid=
     [[ "$LID_CLOSE_MARKER" == "$tmp/default-runtime/armada-powerbuttond/lid-close-ms" ]]
 )
 
+# A refused sleep leaves Steam on a black screen, so a blocked one is never sent.
+(
+    source "$ROOT/system_files/usr/libexec/armada/powerbuttond"
+    STEAM_DIR="$tmp"
+    STEAM_BIN="$tmp/steam"
+    printf '#!/bin/sh\necho "$2" >>"%s/sent"\n' "$tmp" >"$STEAM_BIN"
+    chmod +x "$STEAM_BIN"
+    log() { printf '%s\n' "$*" >>"$tmp/log"; }
+    inhibitors='["idle","a","b","block",0,1],["handle-power-key:sleep","u","p","delay",0,2]'
+    busctl() { :; }
+    timeout() { printf '{"type":"a(ssssuu)","data":[[%s]]}\n' "$inhibitors"; }
+    steam_uri shortpowerpress
+    [[ "$(<"$tmp/sent")" == steam://shortpowerpress ]]
+    inhibitors+=',["idle:sleep","backup","busy","block",0,3]'
+    steam_uri shortpowerpress
+    [[ "$(<"$tmp/sent")" == steam://shortpowerpress ]]
+    grep -q 'blocked by backup: busy' "$tmp/log"
+    # The long-press menu still opens, and a failed lookup must not kill the button.
+    steam_uri longpowerpress
+    timeout() { return 124; }
+    steam_uri shortpowerpress
+    [[ "$(wc -l <"$tmp/sent")" -eq 3 ]]
+)
+
 # Killing a pipeline parent does not terminate its children.
 source "$ROOT/system_files/usr/libexec/armada/powerbuttond"
 LID_CLOSE_MARKER="$tmp/lid-close-ms"
