@@ -1348,3 +1348,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Sensor numbers from Qualcomm's kalama-thermal.dtsi. The cdsp zones claimed four GPU sensors, so gpuss-3 to 6 never registered.
+
+- `patches/1322-firmware-qcom_scm-find-the-Gunyah-watchdog-on-sm8550.patch`
+  source: armada
+  upstream: local
+  notes: The driver is upstream; only the older hypervisor ID is missing. Expiry tested on an Odin 2.

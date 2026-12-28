@@ -364,3 +364,4 @@
 1319-drm-msm-dpu-enable-scaler-detail-enhancer.patch
 1320-misc-let-the-Wi-Fi-chip-wake-the-Odin-2-from-s2idle.patch
 1321-arm64-dts-qcom-sm8550-read-the-cdsp-temperature-from-tsens1.patch
+1322-firmware-qcom_scm-find-the-Gunyah-watchdog-on-sm8550.patch
