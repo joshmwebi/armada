@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Tue, 29 Dec 2026 08:00:00 -0600
+Subject: [PATCH] Core: Relax blocks that the volatile metadata lists nothing in
+
+Volatile metadata gives the code ranges a compiler described, and the
+instructions in them that need ordering. GenerateIR only used it for a
+block that contains a listed instruction. A block with none, which is
+most of them, kept TSO on every access although the metadata says that
+none of them need it. The ranges of FEX_EXTENDEDVOLATILEMETADATA had no
+effect at all without listed instructions.
+
+Use the ranges alone to decide, and keep the accesses that the Mono hacks
+mark ordered.
+
+SM8550, Proton 11, CPU-limited at 640x360: Portal: Revolution 170 -> 182
+FPS, the same as with FEX_TSOENABLED=0.
+---
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index ff0f4a81..75ca5ffa 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -656,10 +656,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+       bool BlockInForceTSOValidRange = false;
+       auto InstForceTSOIt = ForceTSOInstructions.end();
+       if (ForceTSOValidRanges.Contains({Block.Entry, Block.Entry + Block.Size})) {
+-        if (auto It = ForceTSOInstructions.lower_bound(Block.Entry); It != ForceTSOInstructions.end() && *It < Block.Entry + Block.Size) {
+-          InstForceTSOIt = It;
+-          BlockInForceTSOValidRange = true;
+-        }
++        // A block with no listed instruction is covered too: none of its accesses need ordering.
++        InstForceTSOIt = ForceTSOInstructions.lower_bound(Block.Entry);
++        BlockInForceTSOValidRange = true;
+       }
+ 
+       // Set the block entry point
+@@ -757,7 +756,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->ResetDecodeFailure();
+           IR::ForceTSOMode ForceTSO = IR::ForceTSOMode::NoOverride;
+           if (BlockInForceTSOValidRange) {
+-            if (InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) {
++            if ((InstForceTSOIt != ForceTSOInstructions.end() && *InstForceTSOIt == InstAddress) ||
++                (DecodedInfo->Flags & X86Tables::DecodeFlags::FLAG_FORCE_TSO)) {
+               ForceTSO = IR::ForceTSOMode::ForceEnabled;
+             } else {
+               ForceTSO = IR::ForceTSOMode::ForceDisabled;
