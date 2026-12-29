@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Tue, 29 Dec 2026 09:00:00 -0600
+Subject: [PATCH] ir3: don't move vertex shader work into the preamble on a7xx
+ gen2
+
+The preamble runs before every draw. For a vertex shader that is a poor
+trade when draws are small: Fallout 4 uses about 3200 draws of 48
+triangles (median) for its main stage, and its large vertex shaders move
+over 100 instructions each.
+
+Recorded frames on A740 at 1280x720, three alternating runs each:
+Fallout 4 needs 22.9 instead of 25.4 ms of GPU time per frame. Another
+Crab's Treasure and four Portal: Revolution scenes don't change.
+Fragment and compute shaders keep their preamble: without it both games
+get about 2% slower.
+---
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 303e6ed..b474a98 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -540,6 +540,11 @@ struct fd_dev_info {
+       uint32_t max_desc_prefetches_non_fs;
+       uint32_t max_desc_prefetches_binning_vs;
+ 
++      /* The preamble of a VS runs before every draw. Many games use a few
++       * thousand small draws, where it costs more than it saves.
++       */
++      bool no_vs_opt_preamble;
++
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
+    } props;
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 79f084c..bd971c2 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -894,6 +894,8 @@ a7xx_gen2 = GPUProps(
+         # Tested on A740: dEQP integer dot product tests and FSR 4 output
+         # bit-identical with const src1/src3.
+         has_dp4acc_const_src = True,
++        # Measured on A740.
++        no_vs_opt_preamble = True,
+ 
+         QCTDD08049535 = True,
+         QCTDD08901551 = True,
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 2b1f0f5..c2b5681 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -281,6 +281,9 @@ avoid_instr(const nir_instr *instr, const void *data)
+ bool
+ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+ {
++   if (v->type == MESA_SHADER_VERTEX && v->compiler->info->props.no_vs_opt_preamble)
++      return false;
++
+    unsigned max_size;
+    if (v->binning_pass) {
+       const struct ir3_const_state *const_state = ir3_const_state(v);
