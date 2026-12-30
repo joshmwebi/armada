@@ -135,6 +135,9 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0047-ir3-no-optimized-preamble-for-vertex-shaders-on-a7xx-gen2.patch`
   source: armada
   affects: a7xx gen2 (Turnip and freedreno GL; tested on A740 only); less GPU time in games with thousands of small draws
+- `patches/0048-tu-fix-auto-vrs-and-image-shrink-edge-cases.patch`
+  source: armada
+  affects: Turnip with `TU_FORCE_VRS=auto` or `TU_IMAGE_SHRINK`; resets fdinfo baseline on read failure, locks `TU_FRAME_COST_FILE` across processes, and shrinks legacy `vkCmdBeginRenderPass2` / `vkCreateFramebuffer` passes
 - `patches/0036-tu-pad-numnonposvar-to-an-even-number-of-vec4s-on-a7xx-gen1-gen2.patch`
   source: https://gitlab.freedesktop.org/mesa/mesa/-/commit/2fae1d0db80f361502a89d670919c1701badd9e3.patch
   affects: A722, A740 (a7xx gen1 and gen2; Turnip)

@@ -23,6 +23,8 @@ assert_registry "$ARMADA_CANONICAL_REGISTRY" \
     "docker://${ARMADA_CANONICAL_REGISTRY}:testing"
 assert_registry "$ARMADA_CANONICAL_REGISTRY" \
     "ostree-unverified-registry:${ARMADA_CANONICAL_REGISTRY}:testing"
+assert_registry "$ARMADA_FORK_REGISTRY" \
+    "ostree-image-signed:docker://${ARMADA_FORK_REGISTRY}:testing"
 assert_registry "" \
     "ostree-image-signed:docker://example.invalid/${ARMADA_LEGACY_REGISTRY}:stable"
 
@@ -47,6 +49,7 @@ assert_repository "" "ostree-unverified-registry:docker://invalid"
 
 armada_steam_channels_apply "$ARMADA_CANONICAL_REGISTRY" stable
 armada_steam_channels_apply "$ARMADA_LEGACY_REGISTRY" beta
+armada_steam_channels_apply "$ARMADA_FORK_REGISTRY" testing
 if armada_steam_channels_apply "$ARMADA_CANONICAL_REGISTRY" feature-a; then
     echo "non-channel tag unexpectedly uses Steam channels" >&2
     exit 1
@@ -79,6 +82,8 @@ assert_target "$ARMADA_CANONICAL_REGISTRY" beta beta \
     "ostree-image-signed:docker://${ARMADA_CANONICAL_REGISTRY}:stable"
 assert_target "$ARMADA_LEGACY_REGISTRY" stable stable \
     "ostree-image-signed:docker://${ARMADA_LEGACY_REGISTRY}:testing"
+assert_target "$ARMADA_FORK_REGISTRY" stable stable \
+    "ostree-image-signed:docker://${ARMADA_FORK_REGISTRY}:testing"
 assert_target "$ARMADA_CANONICAL_REGISTRY" stable invalid \
     "ostree-image-signed:docker://${ARMADA_CANONICAL_REGISTRY}:stable"
 assert_target "$ARMADA_CANONICAL_REGISTRY" testing - \

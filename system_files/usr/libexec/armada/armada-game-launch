@@ -242,6 +242,17 @@ def display_size(display):
     return (int(match[1]), int(match[2])) if match else None
 
 
+def fps_limit():
+    try:
+        out = subprocess.run(
+            ["/usr/bin/xprop", "-display", ":0", "-root", "GAMESCOPE_FPS_LIMIT"],
+            capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"=\s*(\d+)", out)
+    return int(match[1]) if match else None
+
+
 def below_native():
     # (game size, native size) when the game is to render below native, else None.
     # Steam draws on :0 at the screen's size, and sizes the game's own X display
@@ -375,8 +386,11 @@ def apply_streamlined(settings, game_id=None):
     if not sizes:
         return
     game, native = sizes
-    # The driver shades at full rate while the GPU keeps up with 60 FPS.
+    # The driver shades at full rate while the GPU keeps up with Steam's FPS cap (or 60).
     os.environ.setdefault("TU_FORCE_VRS", "auto")
+    limit = fps_limit()
+    if limit and 20 <= limit <= 120:
+        os.environ.setdefault("TU_VRS_TARGET_FPS", str(limit))
     # A game with a larger size saved can't find it in the mode list and may
     # drop to 640x480, so offer only one size.
     os.environ.setdefault("PROTON_LIMIT_RESOLUTIONS", "1")

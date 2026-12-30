@@ -114,6 +114,27 @@ class Policy(unittest.TestCase):
             game.main()
         self.assertEqual(moves, [1, 0])
 
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux only")
+    def test_recycled_tid_is_not_given_dead_threads_mask(self):
+        spec = importlib.util.spec_from_file_location("odin_game", ODIN / "odin-game.py")
+        game = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(game)
+        masks = {10: set(range(8)), 20: set(range(8)), 21: {3, 4, 5, 6, 7}}
+        starts = {10: 100, 20: 200, 21: 300}
+        game.CPUSET_STATE = Path("/dev/null")
+        game._tid_start = lambda tid: starts.get(tid)
+        game.odin_cpuset.build_slice_commands = lambda active: []
+        saved_calls = (game.os.sched_getaffinity, game.os.sched_setaffinity)
+        self.addCleanup(lambda: [setattr(game.os, n, f) for n, f in
+                                 zip(("sched_getaffinity", "sched_setaffinity"), saved_calls)])
+        game.os.sched_getaffinity = lambda tid: masks[tid]
+        game.os.sched_setaffinity = lambda tid, cores: masks.__setitem__(tid, set(cores))
+        saved_tids = {10: [0, 1, 2, 3, 4, 5, 6, 7], 21: [0, 1, 2]}
+        saved_starts = {10: 100, 21: 250}  # 21 exited (start 250) and was recycled (start 300)
+        game._unlock_cpuset(saved_tids, saved_starts)
+        self.assertEqual(masks[10], set(range(8)))
+        self.assertEqual(masks[21], {3, 4, 5, 6, 7})
+
 
 if __name__ == "__main__":
     unittest.main()

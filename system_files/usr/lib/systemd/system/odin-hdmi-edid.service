@@ -1,11 +1,12 @@
 [Unit]
 Description=AYN Odin 2 Micro-HDMI 1080p60 EDID override
 ConditionPathExists=/sys/bus/i2c/devices/0-0048
-After=systemd-udev-settle.service
+After=sys-kernel-debug.mount
 Before=display-manager.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=5
 ExecStart=/usr/bin/python3 /usr/bin/odin-hdmi-edid
 RemainAfterExit=yes
 

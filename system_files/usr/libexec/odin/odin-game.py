@@ -232,7 +232,15 @@ class XaliaStop:
             print("Game is drawing: stopped Xalia")
 
 
-def _apply_cpuset(saved_tids, known_game_pids, menu_open=False):
+def _tid_start(tid):
+    """Thread start time in clock ticks (field 22 of /proc/<tid>/stat), or None."""
+    try:
+        return int(Path(f"/proc/{tid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _apply_cpuset(saved_tids, known_game_pids, menu_open=False, saved_starts=None):
     procs = _snapshot_procs()
     # Learn game processes from the closed-menu view only. With a menu open,
     # Steam is also on the fast cores and must not be remembered as a game.
@@ -249,9 +257,14 @@ def _apply_cpuset(saved_tids, known_game_pids, menu_open=False):
         try:
             cur = frozenset(os.sched_getaffinity(tid))
             current[tid] = cur
-            if tid not in saved_tids:
+            start = _tid_start(tid) if saved_starts is not None else None
+            recycled = (saved_starts is not None and tid in saved_tids and start is not None
+                        and saved_starts.get(tid) is not None and saved_starts[tid] != start)
+            if tid not in saved_tids or recycled:
                 saved_tids[tid] = (odin_cpuset.mask_to_restore(cur, steam_pid[tid], saved_tids, normal)
                                    if tid in steam_pid else sorted(cur))
+                if saved_starts is not None:
+                    saved_starts[tid] = start
         except OSError:
             pass
     for tid, cores in odin_cpuset.diff_affinity(current, desired_tids).items():
@@ -260,7 +273,10 @@ def _apply_cpuset(saved_tids, known_game_pids, menu_open=False):
         except OSError:
             pass
     try:
-        CPUSET_STATE.write_text(json.dumps({"tids": saved_tids}))
+        state = {"tids": saved_tids}
+        if saved_starts is not None:
+            state["starts"] = saved_starts
+        CPUSET_STATE.write_text(json.dumps(state))
     except OSError:
         pass
     return procs
@@ -271,31 +287,41 @@ def _lock_slices():
         subprocess.run(cmd, capture_output=True, check=False)
 
 
-def _unlock_cpuset(saved_tids=None):
+def _unlock_cpuset(saved_tids=None, saved_starts=None):
     for cmd in odin_cpuset.build_slice_commands(active=False):
         subprocess.run(cmd, capture_output=True, check=False)
     if saved_tids is None and CPUSET_STATE.exists():
         try:
-            saved_tids = json.loads(CPUSET_STATE.read_text()).get("tids", {})
+            data = json.loads(CPUSET_STATE.read_text())
+            saved_tids = data.get("tids", {})
+            if saved_starts is None:
+                saved_starts = data.get("starts", {})
         except (OSError, ValueError):
             saved_tids = {}
     if saved_tids:
+        starts = {int(k): v for k, v in (saved_starts or {}).items()}
         for tid_k, mask in list(saved_tids.items()):
+            tid = int(tid_k)
+            want_start = starts.get(tid)
+            if want_start is not None and _tid_start(tid) != want_start:
+                continue  # thread exited or TID was recycled
             try:
-                os.sched_setaffinity(int(tid_k), set(mask))
+                os.sched_setaffinity(tid, set(mask))
             except OSError:
                 pass
         saved_tids.clear()
+    if saved_starts is not None:
+        saved_starts.clear()
     try:
         CPUSET_STATE.unlink(missing_ok=True)
     except OSError:
         pass
 
 
-def restore(saved_tids=None):
+def restore(saved_tids=None, saved_starts=None):
     scheduler(STOCK)
     workers(0)
-    _unlock_cpuset(saved_tids)
+    _unlock_cpuset(saved_tids, saved_starts)
 
 
 def stop(*_):
@@ -306,6 +332,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     awake = None  # the kernel drops this request by itself if we exit
     saved_tids = {}
+    saved_starts = {}
     known_game_pids = set()
     focus = FocusWatch()
     xalia = XaliaStop()
@@ -322,17 +349,17 @@ def main():
                 workers(-20)
                 if focus.child is None:
                     focus.start()
-                procs = _apply_cpuset(saved_tids, known_game_pids, focus.menu_open)
+                procs = _apply_cpuset(saved_tids, known_game_pids, focus.menu_open, saved_starts)
                 xalia.check(known_game_pids, procs)
             elif awake is not None:
                 awake.close()
                 awake = None
                 # Once more, for threads Steam started since the last scan.
-                procs = _apply_cpuset(saved_tids, known_game_pids)
+                procs = _apply_cpuset(saved_tids, known_game_pids, False, saved_starts)
                 known_game_pids.clear()
                 focus.stop()
                 _move_steam(procs, False)
-                restore(saved_tids)
+                restore(saved_tids, saved_starts)
                 procs = []  # stopping the service now must not move Steam again
                 print("Game closed: stock settings + OS cores restored")
             deadline = time.monotonic() + SCAN_SECONDS
@@ -344,7 +371,7 @@ def main():
         _move_steam(procs, False)
         if awake is not None:
             awake.close()
-        restore(saved_tids)
+        restore(saved_tids, saved_starts)
 
 
 if __name__ == "__main__":

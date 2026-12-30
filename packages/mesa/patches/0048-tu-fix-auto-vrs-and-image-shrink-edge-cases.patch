@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Wed, 30 Dec 2026 02:00:00 -0600
+Subject: [PATCH] tu: fix auto-VRS counter/cost races and legacy render-pass shrink
+
+Three small fixes for TU_FORCE_VRS=auto and TU_IMAGE_SHRINK:
+1. Reset the fdinfo counter baseline on open/read failure so the next
+   half-second sample does not accumulate two windows of GPU time.
+2. Take an advisory flock around TU_FRAME_COST_FILE read-modify-rename
+   so two processes of one game cannot overwrite each other's counts.
+3. Handle traditional vkCmdBeginRenderPass2 and vkCreateFramebuffer
+   under TU_IMAGE_SHRINK the same way as vkCmdBeginRendering.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 8b491a2..6dd04bd 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -7208,7 +7208,24 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+    cmd->state.pass = pass;
+    cmd->state.subpass = pass->subpasses;
+    cmd->state.framebuffer = fb;
+-   tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
++   VkRect2D render_area = pRenderPassBegin->renderArea;
++   if (tu_shrink_enabled()) {
++      unsigned small = 0;
++      for (unsigned i = 0; i < pass->user_attachment_count; i++) {
++         const struct tu_image_view *view = pAttachmentInfo ?
++            tu_image_view_from_handle(pAttachmentInfo->pAttachments[i]) :
++            fb->attachments[i];
++         if (view && view->image->shrunk)
++            small++;
++      }
++      if ((small > 0) != cmd->state.shrink) {
++         cmd->state.shrink = small > 0;
++         cmd->state.dirty |= TU_CMD_DIRTY_FDM;
++      }
++      if (small)
++         render_area = tu_shrink_rect(render_area);
++   }
++   tu_set_render_area(cmd, &render_area,
+                       pRenderPassBegin->pNext);
+    cmd->state.fdm_per_layer = pass->has_layered_fdm;
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d2bca66..55a9c44 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_device.h"
++#include "tu_shrink.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+@@ -4283,11 +4284,26 @@ tu_CreateFramebuffer(VkDevice _device,
+    framebuffer->max_tile_w_constraint = ~0;
+    framebuffer->max_tile_h_constraint = ~0;
+ 
++   bool fb_shrunk = false;
+    if (!imageless) {
+       for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+          VkImageView _iview = pCreateInfo->pAttachments[i];
+          struct tu_image_view *iview = tu_image_view_from_handle(_iview);
+          framebuffer->attachments[i] = iview;
++         if (iview && iview->image->shrunk)
++            fb_shrunk = true;
++      }
++   } else if (tu_shrink_enabled()) {
++      fb_shrunk = tu_shrink_size(framebuffer->width, framebuffer->height) != NULL;
++   }
++   if (fb_shrunk) {
++      const VkExtent2D *small = tu_shrink_size(framebuffer->width, framebuffer->height);
++      if (small) {
++         framebuffer->width = small->width;
++         framebuffer->height = small->height;
++      } else {
++         framebuffer->width = tu_shrink_up(framebuffer->width);
++         framebuffer->height = tu_shrink_up(framebuffer->height);
+       }
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 46dc646..81f8804 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -21,6 +21,7 @@
+ #include "util/os_time.h"
+ #include <mutex>
+ #include <fcntl.h>
++#include <sys/file.h>
+ #include <unistd.h>
+ #include "wsi_common_entrypoints.h"
+ 
+@@ -73,7 +74,17 @@ tu_frame_cost_add(float ms)
+       return;
+    count = 0;
+ 
+-   /* Helper programs of the same game may write here too, so add to the file. */
++   /* Helper programs of the same game may write here too, so lock around
++    * the read-modify-rename so two processes cannot drop each other's counts.
++    */
++   char lockpath[4096], tmp[4096];
++   if (snprintf(lockpath, sizeof(lockpath), "%s.lock", path) >= (int) sizeof(lockpath) ||
++       snprintf(tmp, sizeof(tmp), "%s.%d", path, (int) getpid()) >= (int) sizeof(tmp))
++      return;
++   const int lfd = open(lockpath, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
++   if (lfd >= 0)
++      flock(lfd, LOCK_EX);
++
+    uint32_t bins[TU_COST_BINS] = {}, total = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+@@ -87,16 +98,15 @@ tu_frame_cost_add(float ms)
+       bins[i] += pending[i];
+       pending[i] = 0;
+    }
+-   char tmp[4096];
+-   if (snprintf(tmp, sizeof(tmp), "%s.%d", path, (int) getpid()) >= (int) sizeof(tmp))
+-      return;
+    f = fopen(tmp, "w");
+-   if (!f)
+-      return;
+-   for (unsigned i = 0; i < TU_COST_BINS; i++)
+-      fprintf(f, "%u ", bins[i]);
+-   if (fclose(f) || rename(tmp, path))
+-      unlink(tmp);
++   if (f) {
++      for (unsigned i = 0; i < TU_COST_BINS; i++)
++         fprintf(f, "%u ", bins[i]);
++      if (fclose(f) || rename(tmp, path))
++         unlink(tmp);
++   }
++   if (lfd >= 0)
++      close(lfd);
+ }
+ 
+ /* Called for every presented frame. Twice a second, work out the GPU time per
+@@ -132,12 +142,16 @@ tu_vrs_auto_frame(struct tu_device *device)
+    char path[64], buf[2048];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", device->fd);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+-   if (fd < 0)
++   if (fd < 0) {
++      ns0 = 0; frames = 0; over = under = 0;
+       return;
++   }
+    const ssize_t len = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+-   if (len <= 0)
++   if (len <= 0) {
++      ns0 = 0; frames = 0; over = under = 0;
+       return;
++   }
+    buf[len] = 0;
+    auto field = [&](const char *name) -> uint64_t {
+       const char *p = strstr(buf, name);

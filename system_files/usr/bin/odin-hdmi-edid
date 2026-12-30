@@ -44,7 +44,7 @@ def build_edid_1080p60() -> bytes:
 
 def main() -> None:
     edid = build_edid_1080p60()
-    for _ in range(20):
+    for _ in range(25):
         targets = glob.glob("/sys/kernel/debug/dri/*/HDMI-A-1/edid_override")
         if targets:
             for t in targets:
@@ -55,7 +55,7 @@ def main() -> None:
                     p.write_text("detect\n")
             print(f"Loaded Odin 2 1080p60 EDID override on {targets}")
             return
-        time.sleep(0.5)
+        time.sleep(0.1)
 
 
 if __name__ == "__main__":
