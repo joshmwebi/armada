@@ -100,6 +100,7 @@ systemctl enable armada-guestos.service
 systemctl enable armada-container-binfmt.service
 systemctl enable usr-share-guestos-android.mount
 systemctl enable armada-device-quirks.service
+systemctl enable armada-cold-swap.service
 systemctl enable armada-panel-calibration.service
 systemctl enable armada-rgb.service
 systemctl enable armada-rgb-brightness-watch.service

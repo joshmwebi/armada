@@ -263,6 +263,8 @@ CONFIG_ZRAM_BACKEND_LZ4=y
 CONFIG_ZRAM_BACKEND_LZO=y
 CONFIG_ZRAM_DEF_COMP_ZSTD=y
 CONFIG_ZRAM_DEF_COMP="zstd"
+CONFIG_ZRAM_WRITEBACK=y                     # cold-swap moves unused pages to storage
+CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y            # ... and needs to know which are unused
 CONFIG_CRYPTO_ZSTD=y
 
 CONFIG_PKCS8_PRIVATE_KEY_PARSER=y           # =y silences a per-boot modprobe warning

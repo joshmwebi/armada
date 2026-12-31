@@ -1,0 +1,72 @@
+#!/usr/bin/bash
+# Move swapped-out memory that nothing has touched for a while from RAM to
+# storage, so a big game gets the room. Uses zram's writeback.
+#   cold-swap prepare   before zram is set up: attach the file on storage
+#   cold-swap run       while the system runs: move unused pages when RAM is short
+# Any failure leaves plain zram swap, as without this script.
+set -u
+
+file="${COLD_SWAP_FILE:-/var/lib/armada/cold-swap}"
+zram="${COLD_SWAP_ZRAM:-/sys/block/zram0}"
+meminfo="${COLD_SWAP_MEMINFO:-/proc/meminfo}"
+sizes_mb="2048 1024"    # file size: the first that fits
+spare_mb=3072           # storage that must stay free after creating it
+idle_s=120              # a page is cold after this long without use
+every_s=30
+low_percent=25          # only act when less than this much RAM is available
+first_mb=2048           # flash wear limit: written at most after boot ...
+hourly_mb=1024          # ... and then per hour
+
+make_file() {
+    local dir free size have
+    dir="$(dirname "$file")"
+    have="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+    for size in $sizes_mb; do ((have == size * 1048576)) && return 0; done
+    mkdir -p "$dir" || return 1
+    rm -f "$file"
+    free="$(df --output=avail -m "$dir" | tail -n1)" || return 1
+    for size in $sizes_mb; do ((free >= size + spare_mb)) && break; size=0; done
+    ((size)) || { echo "not enough free storage (${free} MB)"; return 1; }
+    # No copy-on-write (btrfs), and readable by root only: it holds memory contents.
+    (umask 077 && : >"$file") || return 1
+    chattr +C "$file" 2>/dev/null || true
+    fallocate -l "${size}M" "$file" || { rm -f "$file"; return 1; }
+}
+
+prepare() {
+    modprobe zram 2>/dev/null || true
+    [[ -w "$zram/backing_dev" ]] || { echo "this kernel's zram has no writeback"; return 0; }
+    [[ "$(<"$zram/disksize")" == 0 ]] || { echo "zram is already in use"; return 0; }
+    make_file || return 0
+    local loop
+    loop="$(losetup --find --show --direct-io=on "$file")" || return 0
+    echo "$loop" >"$zram/backing_dev" || losetup --detach "$loop"
+}
+
+memory_is_short() {
+    awk -v low="$low_percent" '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{exit !(a * 100 < t * low)}' "$meminfo"
+}
+
+allow_mb() { echo $(($1 * 256)) >"$zram/writeback_limit"; }   # counted in 4 KB pages
+
+run() {
+    [[ -r "$zram/backing_dev" && "$(<"$zram/backing_dev")" != none ]] || { echo "no storage attached, nothing to do"; return 0; }
+    allow_mb "$first_mb"; echo 1 >"$zram/writeback_limit_enable"
+    local refill=$((SECONDS + 3600))
+    while :; do
+        if ((SECONDS >= refill)); then allow_mb "$hourly_mb"; refill=$((SECONDS + 3600)); fi
+        if memory_is_short; then
+            echo "$idle_s" >"$zram/idle"
+            # Fails when the file is full or the limit is reached: try again later.
+            echo type=idle 2>/dev/null >"$zram/writeback" || true
+        fi
+        [[ -n "${COLD_SWAP_ONCE:-}" ]] && return 0
+        sleep "$every_s"
+    done
+}
+
+case "${1:-}" in
+    prepare) prepare ;;
+    run) run ;;
+    *) echo "usage: cold-swap prepare|run" >&2; exit 2 ;;
+esac

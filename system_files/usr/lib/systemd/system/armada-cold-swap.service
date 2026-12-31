@@ -1,0 +1,14 @@
+[Unit]
+Description=Move long-unused swapped memory to storage
+After=swap.target
+ConditionPathExists=/sys/block/zram0/writeback
+
+[Service]
+ExecStart=/usr/libexec/armada/cold-swap run
+Restart=on-failure
+RestartSec=60
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
