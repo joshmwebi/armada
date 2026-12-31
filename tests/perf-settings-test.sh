@@ -429,6 +429,27 @@ for key, value in saved_stream.items():
     if value is not None:
         os.environ[key] = value
 
+# --- armada-game-launch: FEX cache that Steam's install step wipes ------------
+def fex_cache_env(files, **extra):
+    with tempfile.TemporaryDirectory() as shader:
+        for name, size in files.items():
+            path = pathlib.Path(shader, "fex-emu/DiskCache", name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "wb") as out:
+                out.truncate(size)
+        env = {"STEAM_COMPAT_SHADER_PATH": shader, **extra}
+        launch.skip_wiped_fex_cache(env)
+        return env.get("FEX_DISKCACHE")
+
+
+check("fex cache: a game without one may start it", fex_cache_env({}) is None)
+check("fex cache: wiped, so don't save", fex_cache_env({"aa/x.foz": 235000, "aa/x_idx.foz": 34000}) == "0")
+check("fex cache: a kept one stays in use", fex_cache_env({"bb/x.foz": 34000000}) is None)
+check("fex cache: an explicit choice wins", fex_cache_env({"aa/x.foz": 235000}, FEX_DISKCACHE="1") == "1")
+no_shader_path = {}
+launch.skip_wiped_fex_cache(no_shader_path)
+check("fex cache: no shader path, no change", no_shader_path == {})
+
 # --- armada-game-launch: Turnip driver selection -----------------------------
 turnip_root = pathlib.Path(WORK) / "turnip"
 good = turnip_root / "devel"

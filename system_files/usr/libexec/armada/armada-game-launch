@@ -433,6 +433,23 @@ def finish_streamlined():
         os.environ["DXVK_CONFIG"] = "; ".join(filter(None, (config.strip("; "), "dxvk.tilerMode = False")))
 
 
+def skip_wiped_fex_cache(env):
+    # Before some launches Steam runs its install-script step through Proton. FEX
+    # sees another machine key there and deletes the game's saved translations,
+    # leaving only that step's own few hundred KB. Saving them makes FEX emit
+    # slower, relocatable code, so don't when they won't last to the next launch.
+    # A game that keeps its cache, or has none yet, is left alone.
+    shader_path = pathlib.Path(env.get("STEAM_COMPAT_SHADER_PATH", ""))
+    if "FEX_DISKCACHE" in env or not shader_path.is_absolute():
+        return
+    try:
+        sizes = [f.stat().st_size for f in (shader_path / "fex-emu/DiskCache").glob("*/*") if f.is_file()]
+    except OSError:
+        return
+    if sizes and sum(sizes) < 2 * 1024 * 1024:
+        env["FEX_DISKCACHE"] = "0"
+
+
 def apply_perf(settings, game_id):
     # env applies last and verbatim so it can override anything the wrapper
     # set, including FEX_APP_CONFIG and the derived WINE_CPU_TOPOLOGY
@@ -781,6 +798,7 @@ def main():
     # before apply_perf so the user's env settings win
     apply_hdr(settings)
     apply_streamlined(settings, game_id)
+    skip_wiped_fex_cache(os.environ)
 
     if not os.environ.get("PATH"):
         os.environ["PATH"] = os.pathsep.join(SYSTEM_EXEC_PATHS)
