@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Mwebi <joshmwebi@gmail.com>
+Date: Fri, 1 Jan 2027 06:30:00 -0600
+Subject: [PATCH] ir3: keep run-time descriptor indices out of the fragment
+ shader preamble on a7xx gen2
+
+D3D12 games reach their descriptors through an index that is only known at
+run time. Prefetching a texture through such an index needs a normal
+register, which rules out the early preamble, and a late preamble stalls
+every draw. The constant-buffer loads hoisted with it add to that.
+
+Civilization VI (D3D12, about 14000 main-pass draws per frame) on A740 at
+1920x1080, its own graphics benchmark: 88.6 -> 56.0 ms per frame. Without
+any preamble it is 54.7 ms. The compared pictures match.
+
+Shaders with constant descriptor indices (DXVK) don't change: every shader
+in recorded frames of Another Crab's Treasure and Portal: Revolution
+compiles to the same code.
+---
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index b474a98..87130dc 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -545,6 +545,11 @@ struct fd_dev_info {
+        */
+       bool no_vs_opt_preamble;
+ 
++      /* Loads and prefetches through a descriptor index that is only known at
++       * run time make the preamble of a FS slow enough to stall every draw.
++       */
++      bool no_fs_dynamic_desc_preamble;
++
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
+    } props;
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index bd971c2..fbfa7fe 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -896,6 +896,7 @@ a7xx_gen2 = GPUProps(
+         has_dp4acc_const_src = True,
+         # Measured on A740.
+         no_vs_opt_preamble = True,
++        no_fs_dynamic_desc_preamble = True,
+ 
+         QCTDD08049535 = True,
+         QCTDD08901551 = True,
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index c2b5681..639ad3c 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -267,6 +267,21 @@ rewrite_cost(nir_def *def, const void *data)
+    return mov_needed ? def->num_components : 0;
+ }
+ 
++/* Bindless descriptor whose index isn't a constant, as in D3D12 games. */
++static bool
++is_dynamic_descriptor(nir_src src)
++{
++   nir_intrinsic_instr *rsrc = ir3_bindless_resource(src);
++   return rsrc && !nir_src_is_const(rsrc->src[0]);
++}
++
++static bool
++avoid_dynamic_descriptors(const struct ir3_shader_variant *v)
++{
++   return v->type == MESA_SHADER_FRAGMENT &&
++      v->compiler->info->props.no_fs_dynamic_desc_preamble;
++}
++
+ static bool
+ avoid_instr(const nir_instr *instr, const void *data)
+ {
+@@ -275,6 +290,11 @@ avoid_instr(const nir_instr *instr, const void *data)
+ 
+    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+    
++   if (intrin->intrinsic == nir_intrinsic_load_ubo &&
++       avoid_dynamic_descriptors(data) &&
++       is_dynamic_descriptor(intrin->src[0]))
++      return true;
++
+    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
+ }
+ 
+@@ -805,6 +825,11 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+              !ir3_def_is_rematerializable_for_preamble(descs[1], preamble_defs))
+             continue;
+ 
++         if (avoid_dynamic_descriptors(v) &&
++             ((descs[0] && is_dynamic_descriptor(nir_src_for_ssa(descs[0]))) ||
++              (descs[1] && is_dynamic_descriptor(nir_src_for_ssa(descs[1])))))
++            continue;
++
+          bool is_speculatable =
+             (!descs[0] || is_descriptor_prefetch_speculatable(descs[0])) &&
+             (!descs[1] || is_descriptor_prefetch_speculatable(descs[1]));

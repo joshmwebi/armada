@@ -141,6 +141,9 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0049-tu-use-larger-tessellation-buffers-on-a7xx.patch`
   source: armada
   affects: a7xx (Turnip; tested on A740 only); less GPU time in games that tessellate terrain
+- `patches/0050-ir3-no-run-time-descriptors-in-the-fragment-preamble-on-a7xx-gen2.patch`
+  source: armada
+  affects: a7xx gen2 (Turnip; tested on A740 only); less GPU time in D3D12 games with thousands of small draws
 - `patches/0036-tu-pad-numnonposvar-to-an-even-number-of-vec4s-on-a7xx-gen1-gen2.patch`
   source: https://gitlab.freedesktop.org/mesa/mesa/-/commit/2fae1d0db80f361502a89d670919c1701badd9e3.patch
   affects: A722, A740 (a7xx gen1 and gen2; Turnip)
