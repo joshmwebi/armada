@@ -94,6 +94,12 @@ dnf5 -y install --refresh --nogpgcheck \
     --repofrompath 'terra,https://repos.fyralabs.com/terra$releasever' \
     terra-release
 
+# terra-gpg-keys 45-4 moved the keys to /usr/share, but terra-release 45-6 still
+# looks for them in /etc.
+for key in /usr/share/pki/rpm-gpg/RPM-GPG-KEY-terra*; do
+    [[ ! -e "$key" || -e "/etc/pki/rpm-gpg/${key##*/}" ]] || ln -s "$key" /etc/pki/rpm-gpg/
+done
+
 dnf5 -y install --refresh --setopt=install_weak_deps=False "${pkgs[@]}"
 
 
